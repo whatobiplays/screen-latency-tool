@@ -174,13 +174,11 @@ std::uint64_t VulkanRenderer::renderedFrameCount() const {
 }
 
 bool VulkanRenderer::maintenancePresentFencesEnabled() const {
-    return maintenancePresentFencesEnabled_;
+    return maintenanceDiagnostics_.enabled();
 }
 
 const char* VulkanRenderer::maintenanceVariant() const {
-    if (!maintenancePresentFencesEnabled_) return "unavailable";
-    return maintenanceUsesKhrName_ ? "VK_KHR_swapchain_maintenance1" :
-                                     "VK_EXT_swapchain_maintenance1";
+    return maintenanceDiagnostics_.name();
 }
 
 std::string VulkanRenderer::lastRetirementPath() const {
@@ -307,6 +305,7 @@ bool VulkanRenderer::createSurface() {
 }
 
 bool VulkanRenderer::selectPhysicalDevice() {
+    maintenanceDiagnostics_.clear();
     std::uint32_t deviceCount = 0;
     VkResult result = vkEnumeratePhysicalDevices(instance_, &deviceCount, nullptr);
     if (result != VK_SUCCESS || deviceCount == 0) {
@@ -456,6 +455,11 @@ bool VulkanRenderer::createDevice() {
     }
     vkGetDeviceQueue(device_, graphicsQueueFamily_, 0, &graphicsQueue_);
     vkGetDeviceQueue(device_, presentQueueFamily_, 0, &presentQueue_);
+    maintenanceDiagnostics_.publish(
+        !maintenancePresentFencesEnabled_
+            ? VulkanMaintenanceDiagnostics::Variant::Unavailable
+            : (maintenanceUsesKhrName_ ? VulkanMaintenanceDiagnostics::Variant::Khr
+                                       : VulkanMaintenanceDiagnostics::Variant::Ext));
     return true;
 }
 
@@ -1194,7 +1198,10 @@ bool VulkanRenderer::teardownSurface(bool terminalTeardown) {
 }
 
 void VulkanRenderer::destroyDeviceResources() {
-    if (device_ == VK_NULL_HANDLE) return;
+    if (device_ == VK_NULL_HANDLE) {
+        maintenanceDiagnostics_.clear();
+        return;
+    }
     // Callers must first establish quiescence with teardownSurface.
     for (FrameSlot& slot : frameSlots_) {
         if (slot.presentComplete != VK_NULL_HANDLE) vkDestroyFence(device_, slot.presentComplete, nullptr);
@@ -1206,6 +1213,7 @@ void VulkanRenderer::destroyDeviceResources() {
         vkDestroyCommandPool(device_, commandPool_, nullptr);
         commandPool_ = VK_NULL_HANDLE;
     }
+    maintenanceDiagnostics_.clear();
     vkDestroyDevice(device_, nullptr);
     device_ = VK_NULL_HANDLE;
     graphicsQueue_ = VK_NULL_HANDLE;

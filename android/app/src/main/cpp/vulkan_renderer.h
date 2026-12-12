@@ -1,6 +1,7 @@
 #pragma once
 
 #include "stimulus_state.h"
+#include "vulkan_maintenance_diagnostics.h"
 
 #include <android/native_window.h>
 #include <atomic>
@@ -113,6 +114,7 @@ class VulkanRenderer final : public PresentationBackend {
     bool properties2Enabled_ = false;
     bool surfaceCapabilities2Enabled_ = false;
     bool presentResultUncertain_ = false;
+    VulkanMaintenanceDiagnostics maintenanceDiagnostics_;
     std::uint64_t nextSwapchainGeneration_ = 0;
     mutable std::mutex configurationMutex_;
     std::string configurationDiagnostics_ = "swapchain=not-created";

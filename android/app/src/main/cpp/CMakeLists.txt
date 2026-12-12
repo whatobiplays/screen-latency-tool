@@ -37,6 +37,8 @@ if(ANDROID)
 else()
     include(CTest)
     if(BUILD_TESTING)
+        find_package(Threads REQUIRED)
+
         add_executable(stimulus_state_test stimulus_state_test.cpp)
         target_link_libraries(stimulus_state_test PRIVATE stimulus_core)
         add_test(NAME stimulus_state_test COMMAND stimulus_state_test)
@@ -64,5 +66,14 @@ else()
         )
         add_test(NAME vulkan_retirement_policy_test
             COMMAND vulkan_retirement_policy_test)
+
+        add_executable(vulkan_maintenance_diagnostics_test
+            vulkan_maintenance_diagnostics_test.cpp)
+        target_include_directories(vulkan_maintenance_diagnostics_test PRIVATE
+            "${CMAKE_CURRENT_SOURCE_DIR}"
+        )
+        target_link_libraries(vulkan_maintenance_diagnostics_test PRIVATE Threads::Threads)
+        add_test(NAME vulkan_maintenance_diagnostics_test
+            COMMAND vulkan_maintenance_diagnostics_test)
     endif()
 endif()
