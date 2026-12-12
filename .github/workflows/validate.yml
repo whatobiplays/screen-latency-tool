@@ -53,7 +53,8 @@ jobs:
           cache-dependency-path: android/gradle/wrapper/gradle-wrapper.properties
       - uses: android-actions/setup-android@651bceb6f9ca583f16b8d75b62c36ded2ae6fc9c # v4.0.0
         with:
-          packages: |
+          # setup-android v4 tokenizes this input on spaces.
+          packages: >-
             platforms;android-36
             build-tools;36.0.0
             ndk;28.2.13676358
