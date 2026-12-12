@@ -11,7 +11,7 @@ permissions:
 
 jobs:
   source-checks:
-    name: Source checks / make check
+    name: Source checks / make check-source
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
@@ -20,7 +20,7 @@ jobs:
         with:
           node-version: '22'
       - name: Verify all deterministic source checks
-        run: make check
+        run: make check-source
   firmware:
     name: Firmware / Teensy 4.1 build and host tests
     runs-on: ubuntu-24.04

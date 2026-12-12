@@ -2,9 +2,11 @@
 # KiCad's native design checks are a separate version-pinned local profile.
 NODE ?= node
 
-.PHONY: check check-generated check-structural check-erc-gate check-provenance check-bom check-markdown check-validation-tests check-kicad check-firmware check-android firmware-host-tests firmware-build descriptor-validation capture-candidate-build capture-memory-tests android-test android-build
+.PHONY: check check-source check-generated check-structural check-erc-gate check-provenance check-bom check-markdown check-validation-tests check-kicad check-firmware check-android firmware-host-tests firmware-build descriptor-validation capture-candidate-build capture-memory-tests android-test android-build
 
-check: check-generated check-structural check-erc-gate check-provenance check-bom check-markdown check-validation-tests firmware-host-tests
+check: check-source firmware-host-tests
+
+check-source: check-generated check-structural check-erc-gate check-provenance check-bom check-markdown check-validation-tests
 
 check-generated:
 	$(NODE) hardware/prototype/generate.mjs --check
