@@ -330,6 +330,7 @@ class EngineeringUsbSessionTest {
             it[26] = (it[26].toInt() xor 1).toByte()
         }
         val (session, connection) = connectedSession(emptyList(), preflightInfo = mismatchedInfo)
+        var armCalls = 0
 
         val failure = assertThrows(ProtocolViolation::class.java) {
             session.runEngineeringPulse(
@@ -338,11 +339,71 @@ class EngineeringUsbSessionTest {
                 pollIntervalMs = 1,
                 clock = FakeClock(),
                 sleeper = ProbeSleeper {},
+                onBeforeFirstPulseOut = { armCalls++ },
             )
         }
 
         assertTrue(failure.message.orEmpty().contains("serial", ignoreCase = true))
+        assertEquals(0, armCalls)
         assertEquals(listOf(0xE001), connection.commands)
+        assertResourcesClosed(connection)
+    }
+
+    @Test
+    fun nativeArmGateRunsAfterDurableIdAllocationAndBeforeTheFirstPulseOut() {
+        val pressAck = vector("engineering_press_10ms_request_2")
+        val queued = vector("engineering_info_request_0x01020304").also { putU16(it, 50, 250) }
+        val holding = queued.copyOf().also { it[25] = ((it[25].toInt() and 0xC0) or 0x3A).toByte() }
+        val releasing = queued.copyOf().also { it[25] = ((it[25].toInt() and 0xC0) or 0x3B).toByte() }
+        val complete = vector("engineering_info_completed_wrapped_tick_0x01020304")
+            .also { putU16(it, 50, 250) }
+        val (session, connection, stateStore) = connectedSessionWithStore(
+            listOf(pressAck, queued, holding, releasing, complete),
+        )
+        val clock = FakeClock()
+        var armCalls = 0
+
+        val result = session.runEngineeringPulse(
+            durationMs = 250,
+            timeoutMs = 20,
+            pollIntervalMs = 1,
+            clock = clock,
+            sleeper = ProbeSleeper(clock::advance),
+            onBeforeFirstPulseOut = {
+                armCalls++
+                assertEquals(listOf(0xE001), connection.commands)
+                assertEquals(listOf(1L), connection.requestIds)
+                assertEquals(3L, stateStore.loadNextRequestId())
+            },
+        )
+
+        assertEquals(PulseRunResult.Completed, result)
+        assertEquals(1, armCalls)
+        assertEquals(7L, stateStore.loadNextRequestId())
+        assertEquals(listOf(0xE001, 0xE002, 0xE001, 0xE001, 0xE001, 0xE001), connection.commands)
+        assertResourcesClosed(connection)
+    }
+
+    @Test
+    fun nativeArmGateFailureStopsBeforeSendingThePulseCommand() {
+        val (session, connection, stateStore) = connectedSessionWithStore(emptyList())
+        var armCalls = 0
+
+        val failure = assertThrows(IllegalStateException::class.java) {
+            session.runEngineeringPulse(
+                durationMs = 250,
+                onBeforeFirstPulseOut = {
+                    armCalls++
+                    assertEquals(3L, stateStore.loadNextRequestId())
+                    throw IllegalStateException("native surface is not ready")
+                },
+            )
+        }
+
+        assertEquals("native surface is not ready", failure.message)
+        assertEquals(1, armCalls)
+        assertEquals(listOf(0xE001), connection.commands)
+        assertEquals(3L, stateStore.loadNextRequestId())
         assertResourcesClosed(connection)
     }
 
@@ -390,6 +451,7 @@ class EngineeringUsbSessionTest {
             listOf(byteArrayOf(), pressAck, queued, holding, releasing, complete),
         )
         val clock = FakeClock().apply { now = -20 }
+        var armCalls = 0
 
         val result = session.runEngineeringPulse(
             durationMs = 10,
@@ -397,9 +459,14 @@ class EngineeringUsbSessionTest {
             pollIntervalMs = 1,
             clock = clock,
             sleeper = ProbeSleeper(clock::advance),
+            onBeforeFirstPulseOut = {
+                armCalls++
+                assertEquals(listOf(0xE001), connection.commands)
+            },
         )
 
         assertEquals(PulseRunResult.Completed, result)
+        assertEquals(1, armCalls)
         assertEquals(listOf(1L, 2L, 2L, 3L, 4L, 5L, 6L), connection.requestIds)
         assertEquals(listOf(0xE001, 0xE002, 0xE002, 0xE001, 0xE001, 0xE001, 0xE001), connection.commands)
         assertResourcesClosed(connection)
@@ -759,6 +826,22 @@ class EngineeringUsbSessionTest {
         preflightInfo: ByteArray = idleEngineeringInfoResponse(),
     ): Pair<EngineeringUsbSession, FakeConnection> {
         return connectedScriptedSession(responses.map(::ScriptedResponse), preflightInfo)
+    }
+
+    private fun connectedSessionWithStore(
+        responses: List<ByteArray>,
+        preflightInfo: ByteArray = idleEngineeringInfoResponse(),
+    ): Triple<EngineeringUsbSession, FakeConnection, TestRequestIdStateStore> {
+        val connection = FakeConnection(listOf(ScriptedResponse(preflightInfo)) + responses.map(::ScriptedResponse))
+        val stateStore = TestRequestIdStateStore(nextRequestId = 1L)
+        val provider = EngineeringRequestIdSequenceProvider { serial ->
+            assertEquals("0123456789ABCDEF", serial)
+            stateStore
+        }
+        val coordinator = UsbProbeCoordinator(FakePlatform(connection), provider)
+        val candidate = (coordinator.discover() as ProbeDiscovery.Ready).candidate
+        val connected = coordinator.completePermission(candidate, granted = true) as ProbeConnectResult.Connected
+        return Triple(connected.session, connection, stateStore)
     }
 
     private fun openSession(coordinator: UsbProbeCoordinator): EngineeringUsbSession {

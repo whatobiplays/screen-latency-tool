@@ -286,6 +286,43 @@ class AndroidUsbVendorProbe(
         }
     }
 
+    /** Runs the native-rendered pulse without using the Kotlin diagnostic matcher. */
+    fun runNativeStimulusPulse(
+        durationMs: Int,
+        beforeFirstBulkOut: () -> Unit,
+        onSequenceAcceptedImmediately: (Long) -> Unit,
+        listener: EngineeringPulseListener,
+    ) {
+        val session = synchronized(stateLock) { activeSession }
+        if (session == null) {
+            dispatch { listener.onFinished(Result.success(PulseRunResult.Invalidated)) }
+            return
+        }
+        try {
+            worker.execute {
+                val result = runCatching {
+                    session.runEngineeringPulse(
+                        durationMs = durationMs,
+                        onBeforeFirstPulseOut = beforeFirstBulkOut,
+                        onSequenceAccepted = { sequence ->
+                            onSequenceAcceptedImmediately(sequence)
+                            dispatch { listener.onSequenceAccepted(sequence) }
+                        },
+                        onProgress = { update, information ->
+                            dispatch { listener.onProgress(update, information) }
+                        },
+                    )
+                }
+                synchronized(stateLock) {
+                    if (activeSession === session && session.isClosed) activeSession = null
+                }
+                dispatch { listener.onFinished(result) }
+            }
+        } catch (failure: Exception) {
+            dispatch { listener.onFinished(Result.failure(failure)) }
+        }
+    }
+
     /** Arms one engineer-only capture, stays quiet during acquisition, and retrieves the verified archive. */
     fun runEngineeringCapture(
         polarity: Int,
@@ -489,19 +526,7 @@ class AndroidUsbVendorProbe(
     /** Classifies a system key event from a fresh input-device snapshot. */
     fun associateGamepadEvent(event: InputEvent): GamepadAssociation {
         val fixture = synchronized(stateLock) { selectedIdentity } ?: return GamepadAssociation.Ambiguous
-        val currentDevices = InputDevice.getDeviceIds().toList().mapNotNull { id ->
-            InputDevice.getDevice(id)?.let { device ->
-                InputDeviceSnapshot(
-                    deviceId = device.id,
-                    name = device.name,
-                    vendorId = device.vendorId.takeIf { it != 0 },
-                    productId = device.productId.takeIf { it != 0 },
-                    sources = device.sources,
-                    isVirtual = device.isVirtual,
-                    isExternal = device.isExternal,
-                )
-            }
-        }
+        val currentDevices = connectedInputDevices()
         val keyEvent = event as? KeyEvent
         return GamepadIdentityGuard.associate(
             InputEventSnapshot(
@@ -516,6 +541,36 @@ class AndroidUsbVendorProbe(
             fixture,
         )
     }
+
+    /** Rechecks a GameActivity key event against the live Android and USB identities. */
+    fun associateNativeGamepadEvent(deviceId: Int, source: Int, isFromSystem: Boolean): Boolean {
+        val fixture = synchronized(stateLock) { selectedIdentity } ?: return false
+        return GamepadIdentityGuard.associate(
+            InputEventSnapshot(
+                deviceId = deviceId,
+                source = source,
+                isKeyEvent = true,
+                isFromSystem = isFromSystem,
+            ),
+            connectedInputDevices(),
+            fixture,
+        ) is GamepadAssociation.Matched
+    }
+
+    private fun connectedInputDevices(): List<InputDeviceSnapshot> =
+        InputDevice.getDeviceIds().toList().mapNotNull { id ->
+            InputDevice.getDevice(id)?.let { device ->
+                InputDeviceSnapshot(
+                    deviceId = device.id,
+                    name = device.name,
+                    vendorId = device.vendorId.takeIf { it != 0 },
+                    productId = device.productId.takeIf { it != 0 },
+                    sources = device.sources,
+                    isVirtual = device.isVirtual,
+                    isExternal = device.isExternal,
+                )
+            }
+        }
 
     /** Captures a gamepad event for the active pulse; the result is not timing evidence. */
     fun observeGamepadEvent(event: InputEvent): GamepadEventResult {

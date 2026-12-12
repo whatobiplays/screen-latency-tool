@@ -1,0 +1,183 @@
+#pragma once
+
+#include <cstdint>
+#include <cstddef>
+#include <deque>
+#include <mutex>
+#include <string>
+
+namespace screen_latency {
+
+enum class StimulusColor { Black, White };
+enum class AttemptPhase { Idle, AwaitingAcknowledgement, Active, Reconciling, Sealed, Invalid };
+enum class AttemptFailure {
+    None,
+    InvalidInput,
+    DuplicateOrOutOfOrderInput,
+    DeviceChanged,
+    InvalidAcknowledgement,
+    InvalidTimestamp,
+    UsbFailed,
+    LifecycleChanged,
+    MissingWhitePresentation,
+    MissingBlackPresentation,
+    ReconciliationTimedOut,
+    InputDrainBeforeReady,
+};
+enum class KeyAction { Down, Up, Other };
+enum class PresentOutcome { Success, Suboptimal, OutOfDate, SurfaceLost, Error };
+
+struct NativeKeyEvent {
+    std::int64_t eventTimeUptimeNs;
+    int action;
+    int keyCode;
+    int deviceId;
+    int source;
+    int repeatCount;
+    bool fromSystem;
+    bool associatedWithValidatedFixture;
+};
+
+struct FrameSample {
+    std::uint64_t attemptGeneration;
+    std::uint64_t frameNumber;
+    std::int64_t sampledAtUptimeNs;
+    StimulusColor color;
+};
+
+struct AttemptSnapshot {
+    AttemptPhase phase;
+    AttemptFailure failure;
+    std::uint64_t generation;
+    std::uint64_t acknowledgedSequence;
+    bool downSeen;
+    bool upSeen;
+    bool whitePresented;
+    bool blackPresentedAfterWhite;
+    bool ingressOpen;
+    bool readyForInputDrain;
+    std::uint64_t successfulFrames;
+    std::uint64_t droppedDiagnosticEvents;
+};
+
+bool gameActivityEventTimeToUptimeNanos(std::int64_t eventTimeNs,
+                                       std::int64_t currentUptimeNs,
+                                       std::int64_t* eventTimeUptimeNs);
+
+class StimulusState {
+  public:
+    static constexpr int kButtonAKeyCode = 96;
+    static constexpr int kGamepadSource = 0x00000401;
+    static constexpr int kJoystickSource = 0x01000010;
+    static constexpr std::size_t kDiagnosticEventCapacity = 256;
+    static constexpr std::int64_t kReconciliationWindowMs = 500;
+
+    bool arm(std::uint64_t generation, std::int64_t armedAtUptimeMs, bool fifoReady,
+             bool blackBaselinePresented);
+    void acceptInput(const NativeKeyEvent& event);
+    bool acknowledge(std::uint64_t generation, std::uint64_t sequence);
+    bool finishUsb(std::uint64_t generation, bool succeeded,
+                   std::int64_t completedAtUptimeMs);
+    bool closeInputIngressAfterDrain(std::uint64_t generation);
+    void invalidate(AttemptFailure failure);
+    void lifecycleChanged();
+    void advanceTime(std::int64_t nowUptimeMs);
+
+    FrameSample sampleForFrame(std::int64_t sampledAtUptimeNs);
+    void noteFrameResult(const FrameSample& sample,
+                         std::int64_t submissionCallUptimeNs,
+                         bool submitted, PresentOutcome presentation);
+    AttemptSnapshot snapshot() const;
+    std::size_t diagnosticEventCount() const;
+    std::string diagnostics() const;
+    bool blackBaselinePresented() const;
+
+  private:
+    enum class DiagnosticKind { Input, Frame };
+    struct DiagnosticRecord {
+        DiagnosticKind kind;
+        std::uint64_t generation;
+        std::uint64_t acknowledgedSequence;
+        std::int64_t eventTimeUptimeNs;
+        int action;
+        int keyCode;
+        int deviceId;
+        int source;
+        int repeatCount;
+        bool fromSystem;
+        bool associatedWithValidatedFixture;
+        bool accepted;
+        std::uint64_t frameNumber;
+        std::int64_t sampledAtUptimeNs;
+        std::int64_t submissionCallUptimeNs;
+        StimulusColor sampledColor;
+        bool submitted;
+        PresentOutcome presentation;
+    };
+
+    bool isAttemptOpenLocked() const;
+    bool readyForInputDrainLocked() const;
+    void invalidateLocked(AttemptFailure failure);
+    void trySealLocked();
+    StimulusColor colorLocked() const;
+    void appendInputDiagnosticLocked(const NativeKeyEvent& event, bool accepted);
+    void appendFrameDiagnosticLocked(const FrameSample& sample,
+                                     std::int64_t submissionCallUptimeNs,
+                                     bool submitted, PresentOutcome presentation);
+
+    mutable std::mutex mutex_;
+    AttemptPhase phase_ = AttemptPhase::Idle;
+    AttemptFailure failure_ = AttemptFailure::None;
+    std::uint64_t generation_ = 0;
+    std::uint64_t lastGeneration_ = 0;
+    std::uint64_t acknowledgedSequence_ = 0;
+    std::int64_t armedAtUptimeMs_ = 0;
+    std::int64_t downAtUptimeNs_ = 0;
+    std::int64_t reconciliationDeadlineUptimeMs_ = 0;
+    int downDeviceId_ = 0;
+    bool downSeen_ = false;
+    bool upSeen_ = false;
+    bool usbSucceeded_ = false;
+    bool blackBaselinePresented_ = false;
+    bool inputIngressOpen_ = false;
+    bool whitePresented_ = false;
+    bool blackPresentedAfterWhite_ = false;
+    std::uint64_t whiteFrameNumber_ = 0;
+    std::uint64_t frameNumber_ = 0;
+    std::uint64_t successfulFrames_ = 0;
+    std::uint64_t droppedDiagnosticEvents_ = 0;
+    std::deque<DiagnosticRecord> diagnosticEvents_;
+};
+
+class PresentationBackend {
+  public:
+    virtual ~PresentationBackend() = default;
+    virtual bool waitForFrameSlot(std::uint32_t frameSlot) = 0;
+    virtual PresentOutcome acquire(std::uint32_t frameSlot, std::uint32_t* imageIndex) = 0;
+    virtual bool record(std::uint32_t frameSlot, std::uint32_t imageIndex,
+                        StimulusColor color) = 0;
+    virtual void retireAfterRecordFailure(std::uint32_t frameSlot,
+                                          std::uint32_t imageIndex) = 0;
+    virtual bool submit(std::uint32_t frameSlot, std::uint32_t imageIndex) = 0;
+    virtual void retireAfterSubmitFailure(std::uint32_t frameSlot,
+                                          std::uint32_t imageIndex) = 0;
+    virtual PresentOutcome present(std::uint32_t frameSlot, std::uint32_t imageIndex) = 0;
+    virtual std::int64_t monotonicUptimeNanos() const = 0;
+};
+
+class FrameCoordinator {
+  public:
+    explicit FrameCoordinator(std::uint32_t frameSlotCount);
+    PresentOutcome draw(PresentationBackend& backend, StimulusState& state,
+                        std::int64_t sampledAtNs);
+    std::uint32_t currentFrameSlot() const { return currentFrameSlot_; }
+
+  private:
+    std::uint32_t frameSlotCount_;
+    std::uint32_t currentFrameSlot_ = 0;
+};
+
+const char* phaseName(AttemptPhase phase);
+const char* failureName(AttemptFailure failure);
+
+}  // namespace screen_latency

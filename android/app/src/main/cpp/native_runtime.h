@@ -1,0 +1,68 @@
+#pragma once
+
+#include "stimulus_state.h"
+#include "vulkan_renderer.h"
+
+#include <android/choreographer.h>
+#include <game-activity/GameActivity.h>
+#include <game-activity/native_app_glue/android_native_app_glue.h>
+
+#include <atomic>
+#include <cstdint>
+#include <memory>
+#include <string>
+
+namespace screen_latency {
+
+class NativeRuntime final : public std::enable_shared_from_this<NativeRuntime> {
+  public:
+    explicit NativeRuntime(android_app* app);
+    void run();
+
+    bool armAttempt(std::uint64_t generation, std::int64_t armedAtUptimeMs);
+    bool acknowledgeSequence(std::uint64_t generation, std::uint64_t sequence);
+    bool finishUsbAttempt(std::uint64_t generation, bool succeeded,
+                          std::int64_t finishedAtUptimeMs);
+    bool requestInputDrain(std::uint64_t generation);
+    void invalidateAttempt();
+    AttemptSnapshot attemptSnapshot();
+    std::string attemptDiagnostics() const;
+    void setSoftwareSmokeMode(bool enabled);
+    bool beginSoftwareSmoke(std::uint64_t generation, std::int64_t armedAtUptimeMs);
+    std::uint64_t nativeInputEventCount() const;
+    std::uint64_t softwareSmokeDownCount() const;
+    std::uint64_t softwareSmokeUpCount() const;
+    std::uint64_t successfulVulkanFrameCount() const;
+    bool fifoReady() const;
+
+  private:
+    static void handleAppCommand(android_app* app, std::int32_t command);
+    static void onChoreographerFrame(long frameTimeNs, void* context);
+    void handleCommand(std::int32_t command);
+    void scheduleFrame();
+    void processInputBuffer();
+    void processKeyEvent(const GameActivityKeyEvent& event);
+    bool associateWithFixture(const GameActivityKeyEvent& event);
+    void drawScheduledFrame();
+
+    android_app* app_;
+    StimulusState stimulusState_;
+    VulkanRenderer renderer_;
+    AChoreographer* choreographer_ = nullptr;
+    std::atomic<bool> framePending_{false};
+    std::atomic<std::uint64_t> inputDrainGeneration_{0};
+    std::atomic<std::int64_t> pendingFrameTimeNs_{0};
+    std::atomic<bool> softwareSmokeMode_{false};
+    std::atomic<std::uint64_t> nativeInputEventCount_{0};
+    std::atomic<std::uint64_t> softwareSmokeDownCount_{0};
+    std::atomic<std::uint64_t> softwareSmokeUpCount_{0};
+    bool foreground_ = false;
+    jmethodID associateGamepadMethod_ = nullptr;
+};
+
+std::shared_ptr<NativeRuntime> activeRuntime();
+void publishRuntime(std::shared_ptr<NativeRuntime> runtime);
+void setSoftwareSmokeRequested(bool enabled);
+bool softwareSmokeRequested();
+
+}  // namespace screen_latency

@@ -1,12 +1,16 @@
-# Android USB probe
+# Android probe and stimulus
 
-This build contains the reusable USB vendor-interface probe for the engineering fixture. It targets Android 11 and later. The probe keeps HID interface 0 available to Android and claims only vendor interface 1.
+The Android app combines the USB vendor-interface probe with a native fullscreen stimulus. It targets Android 11 and later. The existing `MainActivity` remains the entry point and USB diagnostic owner; it now derives from GameActivity and hosts the native renderer. The probe keeps HID interface 0 available to Android and claims only vendor interface 1.
 
-The app module uses AGP's built-in Kotlin support and does not apply `org.jetbrains.kotlin.android`. The independent `:probe` JVM module uses the pinned Kotlin/JVM plugin for protocol, descriptor, session, and identity rules. Its unit tests run without an Android device or emulator.
+The app module uses AGP's built-in Kotlin support and does not apply `org.jetbrains.kotlin.android`. The independent `:probe` JVM module uses the pinned Kotlin/JVM plugin for protocol, descriptor, session, and identity rules. Its unit tests run without an Android device or emulator. The C++ stimulus state has no renderer dependency and has deterministic host tests.
 
 ## Pinned toolchain
 
 The wrapper uses Gradle 9.7.1 and verifies its binary distribution against the SHA-256 in Gradle's [release checksum list](https://gradle.org/release-checksums/). The app uses AGP 9.5.1, JDK 21, and Android SDK 36. The feasibility candidate pins these versions.
+
+The app pins NDK 28.2.13676358, CMake 3.22.1, GameActivity 4.4.2, and AppCompat 1.8.0. GameActivity extends `AppCompatActivity`, and the 4.4.2 artifact does not declare AppCompat as a transitive dependency. The app builds arm64-v8a and x86_64. The project keeps the existing Gradle, AGP, Kotlin, JDK, and SDK pins.
+
+The native target links GameActivity's Prefab static library. The linker retains `Java_com_google_androidgamesdk_GameActivity_initializeNativeCode`, as required by Android's [GameActivity migration guide](https://developer.android.com/games/agdk/game-activity/migrate-native-activity#work_around_the_unsatisfiedlinkerror_issue). Without that symbol, the APK builds but GameActivity fails when the Activity starts.
 
 ## Compatibility caveat
 
@@ -16,7 +20,7 @@ A successful local build or unit-test run shows only that the pinned configurati
 
 Sources: [Kotlin Gradle project configuration](https://kotlinlang.org/docs/gradle-configure-project.html), [Android Gradle plugin compatibility](https://developer.android.com/build/releases/about-agp), and [AGP built-in Kotlin migration](https://developer.android.com/build/migrate-to-built-in-kotlin).
 
-## Manual smoke screen
+## Existing USB diagnostic
 
 Launch Screen Latency USB Probe from the Android app list. Discover proceeds only when one matching USB device is present. After Android grants permission, the probe validates descriptors and protected strings, then claims vendor interface 1 while Android keeps HID interface 0.
 
@@ -24,7 +28,54 @@ Before sending `ENGINEERING_PRESS_PULSE`, the app requests `ENGINEERING_INFO` an
 
 Gamepad input appears as diagnostic status. The Activity consumes gamepad events so controller buttons cannot activate the screen's buttons. Non-key `MotionEvent`s from gamepad or joystick sources are ignored by the button press/release matcher; source membership checks accept composite Android source flags. Ambiguous devices and invalid key order remain rejected. These events and firmware ticks do not set T0.
 
-Before connecting physical hardware, the owner must release the current-limit, protected-supply, wiring, and VUSB isolation gates documented in [REF-WIRE-001](../docs/reference/REF-WIRE-001-usb-and-control-contract.md). The screen cannot determine whether those gates have been released. This software run did not include physical testing.
+Before connecting physical hardware, the owner must release the current-limit, protected-supply, wiring, and VUSB isolation gates documented in [REF-WIRE-001](../docs/reference/REF-WIRE-001-usb-and-control-contract.md). The screen cannot determine whether those gates have been released. No physical test was run.
+
+## Native stimulus activity
+
+The existing Activity starts the GameActivity native loop. The Kotlin USB probe and its diagnostic overlay stay in `MainActivity`; no service or second Activity owns a USB session or measurement attempt. The overlay is hidden while the stimulus is fullscreen and restored when the operation ends. At native startup, the loop clears GameActivity's default key and motion filters so controller input sources reach its event buffer. It validates gamepad and joystick key events and clears motion events without using them as stimulus input.
+
+The **Run 250 ms Vulkan stimulus** button uses the same validated USB session as the existing 10 ms diagnostic. Before the first E002 OUT request, the probe verifies the protected fixture serial, durably advances the request-ID counter, and arms the native attempt. E001 preflight and the 10 ms diagnostic do not arm this attempt. An exact E002 retry reuses the same request and does not arm again.
+
+GameActivity input can arrive before the firmware acknowledges E002. The native attempt validates the event and changes its target immediately. The acknowledgement later binds the assigned firmware sequence to the same generation. A failed acknowledgement, USB transfer, or lifecycle transition invalidates that generation. Input timestamps retain GameActivity's nanosecond values in Android's uptime clock domain; the armed time comes from Android uptime milliseconds. Events whose millisecond timestamp equals the arm time are rejected as ambiguous. These timestamps remain separate from fixture DWT ticks and do not establish T0. See the [GameActivity key event contract](https://developer.android.com/reference/games/game-activity/struct/game-activity-key-event) and [`InputEvent.getEventTime`](https://developer.android.com/reference/android/view/InputEvent#getEventTime()).
+
+One validated Button A down changes the target from black to white. The matching release changes the target back to black and is unmeasured. Both events must come from the same associated device, have valid system provenance, arrive in order, and use a non-repeated key event. Duplicate, stale, ambiguous, wrong-device, wrong-button, or out-of-order input invalidates the attempt. The native event timestamp is converted from GameActivity nanoseconds to Android uptime milliseconds for diagnostics; it is not fixture DWT time and does not establish T0.
+
+The native attempt uses a 250 ms default stimulus. After the USB operation succeeds, the app allows at most 500 ms for acknowledgement, one valid down/up pair, and successful white-then-black frame presentations. Once those conditions hold, `MainActivity` stops forwarding gamepad events and requests a native input drain. The native looper processes queued key events before closing ingress and sealing; a queued duplicate therefore invalidates the attempt. The white target is not extended to hide a missed frame. Cancellation, Activity pause or destruction, USB failure, or surface loss invalidates the generation.
+
+The renderer-independent `StimulusState` owns the attempt phase, input validation, targets, and bounded diagnostic records. Its mutex protects calls from the Kotlin/JNI bridge and the native loop. The native loop owns the renderer and samples stimulus state once after successful image acquisition, then records and submits the frame. Input events only update state; they never trigger authoritative frame submission. The bounded records include generation and sequence, input provenance and uptime timestamp, sampled frame color and uptime timestamp, submission-call time, presentation result, and terminal reason. Overflow drops the oldest record and increments a counter. The Activity also reports the current Android display mode and active swapchain configuration. No synchronous disk writes or per-frame log output run on the presentation path.
+
+## Vulkan presentation and cleanup
+
+The renderer clears the entire surface to opaque SDR black or white and requests FIFO presentation. It does not add a UI renderer, HDR path, or timing source. A recorded color is tied to the target sampled for that acquired frame. The attempt requires successful queue presentation of a white frame and a later black frame; this does not prove when a physical panel emitted either color.
+
+Surface creation, swapchain images, image views, framebuffers, command buffers, semaphores, and fences belong to one renderer generation. The renderer waits up to one second for each frame fence and image acquisition. A render-fence timeout makes the renderer terminal; an acquisition timeout invalidates the active attempt and enters swapchain recovery. The renderer associates render-finished semaphores with swapchain images and waits for that image to be reacquired before reusing its semaphore.
+
+The renderer treats `VK_KHR_swapchain_maintenance1` and `VK_EXT_swapchain_maintenance1` as optional. It enables a variant only when the matching instance surface-maintenance extension, device extension, and feature dependencies are available. If device creation with the optional extension fails, it retries with core swapchain support. With maintenance enabled, same-surface recreation passes `oldSwapchain`, retains the retired generation, and waits for its render and present fences before destruction. At most one retired generation is retained.
+
+When maintenance fences are unavailable or a present result is uncertain, the renderer replaces the Vulkan surface and uses a scoped `vkDeviceWaitIdle` teardown before destroying that surface's resources. The same accommodation runs at terminal shutdown. Device idle drains device work, but it does not prove that the presentation engine has finished reading every submitted image. This remains a presentation-retirement limitation and must be reassessed before production qualification. On a failed submit, the maintenance path releases the acquired image and consumes its acquire semaphore with an empty queue submission before replacing the surface. The fallback path uses an empty submit followed by presentation to retire the acquired image. A failed recovery makes the renderer terminal. A record or submit failure invalidates the attempt.
+
+The native loop stops scheduling frames when the Activity has no valid window or is no longer foregrounded. A new window creates a fresh surface and swapchain generation. Surface loss, out-of-date presentation, failed acquisition, and failed submission invalidate active evidence. Cleanup destroys synchronization and swapchain resources before the surface and instance; no old frame can make a later attempt valid.
+
+## Software validation
+
+The host test target exercises input validation, duplicates and ordering, acknowledgement and USB reconciliation, queued-input drain before sealing, lifecycle invalidation, missing-frame invalidation, timestamp conversion and the arm boundary, bounded diagnostics, and repeated frame sampling. The fake presentation backend records acquire, sample, record, submit, and present order. It verifies that input does not submit a frame and that continuous FIFO sampling keeps the current target visible across frames.
+
+On API 36, `GameActivityVulkanSmokeTest` launches the regular Activity, waits for window focus and stable fullscreen FIFO frames, then arms a software-only attempt. It injects a gamepad A-button down/up pair through `UiAutomation.injectInputEvent`. Android's input dispatcher delivers the events through `MainActivity` into GameActivity's native input buffer. The test confirms both native edges, a white stimulus followed by black, and successful Vulkan FIFO frames. The fixture-association bypass is enabled only in the `softwareSmoke` build, which sends no USB command. The emulator result covers Android input and renderer integration. It provides no evidence about physical gamepads, panel response, latency, or measurement.
+
+Run the applicable checks from the repository root:
+
+```sh
+cmake -S android/app/src/main/cpp -B /tmp/screen-latency-native -DCMAKE_BUILD_TYPE=Debug
+cmake --build /tmp/screen-latency-native --parallel
+ctest --test-dir /tmp/screen-latency-native --output-on-failure
+```
+
+```sh
+./android/gradlew -p android test assembleDebug
+./android/gradlew -p android assembleRelease connectedSoftwareSmokeAndroidTest
+```
+
+The instrumentation command requires an API 36 emulator. CI creates a temporary Google APIs x86_64 AVD, installs the dedicated `softwareSmoke` APK, and runs this bounded test. Standard Debug and Release APKs do not include the fixture-association bypass. Emulator output does not count as physical measurement evidence.
 
 ## Request-ID persistence
 
@@ -48,4 +99,4 @@ The event checks use Android's [`InputEvent.getDeviceId`](https://developer.andr
 
 ## Scope
 
-The probe implements USB discovery, permission, identity validation, engineering commands, and gamepad event association. It does not provide the Issue #6 renderer or qualification UI. Host checks do not qualify USB timing, physical hardware, or measurement accuracy.
+The probe implements USB discovery, permission, identity validation, engineering commands, and gamepad event association. The native path adds a fullscreen engineering stimulus and software-visible state only. It does not produce display-response measurements, establish fixture T0, qualify the physical gamepad-to-panel path, or replace the safety gates in [REF-WIRE-001](../docs/reference/REF-WIRE-001-usb-and-control-contract.md). Those physical obligations remain unqualified by host tests and emulators.

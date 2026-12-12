@@ -35,11 +35,16 @@ jobs:
         run: |
           PLATFORMIO_CORE_DIR="${RUNNER_TEMP}/platformio-core" make check-firmware PLATFORMIO="${RUNNER_TEMP}/pio-venv/bin/pio"
   android:
-    name: Android / unit tests and debug build
+    name: Android / native, JVM, and API 36 smoke checks
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - name: Run deterministic native state tests
+        run: |
+          cmake -S android/app/src/main/cpp -B "${RUNNER_TEMP}/issue6-native-tests" -DCMAKE_BUILD_TYPE=Debug
+          cmake --build "${RUNNER_TEMP}/issue6-native-tests" --parallel
+          ctest --test-dir "${RUNNER_TEMP}/issue6-native-tests" --output-on-failure
       - uses: actions/setup-java@dd06d9cba3e5552c54d9f8ea23572deb30010f7c # v6.0.0
         with:
           distribution: temurin
@@ -48,6 +53,34 @@ jobs:
           cache-dependency-path: android/gradle/wrapper/gradle-wrapper.properties
       - uses: android-actions/setup-android@651bceb6f9ca583f16b8d75b62c36ded2ae6fc9c # v4.0.0
         with:
-          packages: 'platforms;android-36 build-tools;36.0.0'
-      - name: Run Android and JVM tests and build the probe
-        run: ./android/gradlew -p android test assembleDebug
+          packages: |
+            platforms;android-36
+            build-tools;36.0.0
+            ndk;28.2.13676358
+            cmake;3.22.1
+            emulator
+            system-images;android-36;google_apis;x86_64
+      - name: Run Android and JVM tests and build the app
+        run: ./android/gradlew -p android test assembleDebug assembleRelease
+      - name: Create a temporary API 36 emulator
+        env:
+          ANDROID_AVD_HOME: ${{ runner.temp }}/issue6-avd
+        run: |
+          mkdir -p "${ANDROID_AVD_HOME}"
+          printf 'no\n' | avdmanager create avd \
+            --name issue6-api36 \
+            --package 'system-images;android-36;google_apis;x86_64' \
+            --device pixel_2 \
+            --force
+      - name: Boot the API 36 emulator
+        env:
+          ANDROID_AVD_HOME: ${{ runner.temp }}/issue6-avd
+        run: |
+          emulator -avd issue6-api36 -no-window -no-audio -no-boot-anim \
+            -gpu swiftshader_indirect -no-snapshot -wipe-data \
+            > "${RUNNER_TEMP}/issue6-emulator.log" 2>&1 &
+          adb wait-for-device
+          timeout 300 bash -c 'until [ "$(adb shell getprop sys.boot_completed 2>/dev/null | tr -d "\r")" = "1" ]; do sleep 2; done'
+          adb shell wm dismiss-keyguard
+      - name: Run the bounded GameActivity and Vulkan integration smoke
+        run: ./android/gradlew -p android connectedSoftwareSmokeAndroidTest

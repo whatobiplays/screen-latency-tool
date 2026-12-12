@@ -1,0 +1,119 @@
+#pragma once
+
+#include "stimulus_state.h"
+
+#include <android/native_window.h>
+#include <atomic>
+#include <cstdint>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <vector>
+#ifndef VK_USE_PLATFORM_ANDROID_KHR
+#define VK_USE_PLATFORM_ANDROID_KHR
+#endif
+#include <vulkan/vulkan.h>
+
+namespace screen_latency {
+
+class VulkanRenderer final : public PresentationBackend {
+  public:
+    explicit VulkanRenderer(StimulusState& stimulusState);
+    ~VulkanRenderer();
+
+    VulkanRenderer(const VulkanRenderer&) = delete;
+    VulkanRenderer& operator=(const VulkanRenderer&) = delete;
+
+    bool onWindowAvailable(ANativeWindow* window);
+    void onWindowTerminated();
+    void requestRecreation();
+    void drawFrame(std::int64_t frameTimeNs);
+    void shutdown();
+
+    bool readyForArm() const;
+    bool fifoReady() const;
+    std::uint64_t renderedFrameCount() const;
+    bool maintenancePresentFencesEnabled() const;
+    const char* maintenanceVariant() const;
+    const char* lastRetirementPath() const;
+    std::string configurationDiagnostics() const;
+
+    bool waitForFrameSlot(std::uint32_t frameSlot) override;
+    PresentOutcome acquire(std::uint32_t frameSlot, std::uint32_t* imageIndex) override;
+    bool record(std::uint32_t frameSlot, std::uint32_t imageIndex,
+                StimulusColor color) override;
+    void retireAfterRecordFailure(std::uint32_t frameSlot,
+                                  std::uint32_t imageIndex) override;
+    bool submit(std::uint32_t frameSlot, std::uint32_t imageIndex) override;
+    void retireAfterSubmitFailure(std::uint32_t frameSlot,
+                                  std::uint32_t imageIndex) override;
+    PresentOutcome present(std::uint32_t frameSlot, std::uint32_t imageIndex) override;
+    std::int64_t monotonicUptimeNanos() const override;
+
+  private:
+    struct SwapchainResources;
+    struct FrameSlot {
+        VkSemaphore imageAvailable = VK_NULL_HANDLE;
+        VkFence renderComplete = VK_NULL_HANDLE;
+        VkFence presentComplete = VK_NULL_HANDLE;
+        std::uint64_t presentGeneration = 0;
+        bool presentCompletionUnknown = false;
+    };
+
+    bool createInstance();
+    bool createSurface();
+    bool selectPhysicalDevice();
+    bool createDevice();
+    bool createFrameResources();
+    bool createSwapchain(VkSwapchainKHR oldSwapchain,
+                         std::unique_ptr<SwapchainResources>* created);
+    bool recreateSwapchain();
+    bool replaceSurface();
+    bool createSwapchainResources(SwapchainResources* resources);
+    void destroySwapchainResources(SwapchainResources* resources);
+    bool waitForPresentFence(FrameSlot& slot);
+    bool waitForSwapchainRetirement(std::uint64_t generation);
+    void failTerminal(const char* reason);
+    void completePresentFence(FrameSlot& slot);
+    bool initializeForWindow();
+    void teardownSurface(bool terminalTeardown);
+    void destroyDeviceResources();
+    bool chooseMaintenanceExtension();
+
+    StimulusState& stimulusState_;
+    ANativeWindow* window_ = nullptr;
+    VkInstance instance_ = VK_NULL_HANDLE;
+    VkPhysicalDevice physicalDevice_ = VK_NULL_HANDLE;
+    VkDevice device_ = VK_NULL_HANDLE;
+    VkSurfaceKHR surface_ = VK_NULL_HANDLE;
+    VkQueue graphicsQueue_ = VK_NULL_HANDLE;
+    VkQueue presentQueue_ = VK_NULL_HANDLE;
+    std::uint32_t graphicsQueueFamily_ = 0;
+    std::uint32_t presentQueueFamily_ = 0;
+    std::uint32_t instanceApiVersion_ = VK_API_VERSION_1_0;
+    VkCommandPool commandPool_ = VK_NULL_HANDLE;
+    FrameSlot frameSlots_[2];
+    std::unique_ptr<SwapchainResources> activeSwapchain_;
+    std::vector<std::unique_ptr<SwapchainResources>> retiredSwapchains_;
+    FrameCoordinator frameCoordinator_{2};
+    std::atomic<bool> ready_{false};
+    std::atomic<bool> fifoReady_{false};
+    std::atomic<std::uint64_t> renderedFrameCount_{0};
+    bool windowRecreationPending_ = false;
+    bool retirementWaitTimedOut_ = false;
+    bool terminalFailure_ = false;
+    bool maintenancePresentFencesEnabled_ = false;
+    bool maintenanceUsesKhrName_ = false;
+    bool instanceMaintenanceKhrEnabled_ = false;
+    bool instanceMaintenanceExtEnabled_ = false;
+    bool properties2Enabled_ = false;
+    bool surfaceCapabilities2Enabled_ = false;
+    bool presentResultUncertain_ = false;
+    std::uint64_t nextSwapchainGeneration_ = 0;
+    mutable std::mutex configurationMutex_;
+    std::string configurationDiagnostics_ = "swapchain=not-created";
+    std::string terminalFailureReason_ = "none";
+    char retirementPath_[80] = "not-used";
+};
+
+}  // namespace screen_latency
