@@ -30,4 +30,6 @@ public final class NativeStimulusBridge {
     public static native void setSoftwareSmokeMode(boolean enabled);
 
     public static native boolean beginSoftwareSmoke(long generation, long armedAtUptimeMs);
+
+    public static native boolean requestSurfaceRecreationForTest();
 }

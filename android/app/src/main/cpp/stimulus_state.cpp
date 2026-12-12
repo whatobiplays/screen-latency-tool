@@ -132,6 +132,14 @@ bool StimulusState::acknowledge(std::uint64_t generation, std::uint64_t sequence
         return false;
     }
     acknowledgedSequence_ = sequence;
+    for (DiagnosticRecord& event : diagnosticEvents_) {
+        const bool acceptedEvent = event.kind == DiagnosticKind::Input
+                                       ? event.accepted
+                                       : event.submitted && event.presentation == PresentOutcome::Success;
+        if (event.generation == generation && event.acknowledgedSequence == 0 && acceptedEvent) {
+            event.acknowledgedSequence = sequence;
+        }
+    }
     phase_ = usbSucceeded_ ? AttemptPhase::Reconciling : AttemptPhase::Active;
     trySealLocked();
     return true;
@@ -404,8 +412,7 @@ FrameCoordinator::FrameCoordinator(std::uint32_t frameSlotCount) : frameSlotCoun
     if (frameSlotCount_ == 0) throw std::invalid_argument("frame slot count must be positive");
 }
 
-PresentOutcome FrameCoordinator::draw(PresentationBackend& backend, StimulusState& state,
-                                      std::int64_t sampledAtNs) {
+PresentOutcome FrameCoordinator::draw(PresentationBackend& backend, StimulusState& state) {
     if (!backend.waitForFrameSlot(currentFrameSlot_)) {
         state.lifecycleChanged();
         return PresentOutcome::Error;
@@ -423,7 +430,7 @@ PresentOutcome FrameCoordinator::draw(PresentationBackend& backend, StimulusStat
 
     const bool acquireNeedsRecreation = acquired == PresentOutcome::Suboptimal;
     if (acquireNeedsRecreation) state.lifecycleChanged();
-    const FrameSample sample = state.sampleForFrame(sampledAtNs);
+    const FrameSample sample = state.sampleForFrame(backend.monotonicUptimeNanos());
     if (!backend.record(currentFrameSlot_, imageIndex, sample.color)) {
         state.noteFrameResult(sample, 0, false, PresentOutcome::Error);
         state.lifecycleChanged();

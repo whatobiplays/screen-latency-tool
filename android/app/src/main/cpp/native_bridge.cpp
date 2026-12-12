@@ -116,3 +116,9 @@ Java_io_screenlatency_tool_NativeStimulusBridge_beginSoftwareSmoke(JNIEnv*, jcla
                ? JNI_TRUE
                : JNI_FALSE;
 }
+
+extern "C" JNIEXPORT jboolean JNICALL
+Java_io_screenlatency_tool_NativeStimulusBridge_requestSurfaceRecreationForTest(JNIEnv*, jclass) {
+    const auto runtime = screen_latency::activeRuntime();
+    return runtime != nullptr && runtime->requestSurfaceRecreationForTest() ? JNI_TRUE : JNI_FALSE;
+}

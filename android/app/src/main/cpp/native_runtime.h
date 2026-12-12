@@ -29,6 +29,7 @@ class NativeRuntime final : public std::enable_shared_from_this<NativeRuntime> {
     std::string attemptDiagnostics() const;
     void setSoftwareSmokeMode(bool enabled);
     bool beginSoftwareSmoke(std::uint64_t generation, std::int64_t armedAtUptimeMs);
+    bool requestSurfaceRecreationForTest();
     std::uint64_t nativeInputEventCount() const;
     std::uint64_t softwareSmokeDownCount() const;
     std::uint64_t softwareSmokeUpCount() const;
@@ -51,8 +52,10 @@ class NativeRuntime final : public std::enable_shared_from_this<NativeRuntime> {
     AChoreographer* choreographer_ = nullptr;
     std::atomic<bool> framePending_{false};
     std::atomic<std::uint64_t> inputDrainGeneration_{0};
-    std::atomic<std::int64_t> pendingFrameTimeNs_{0};
     std::atomic<bool> softwareSmokeMode_{false};
+#if defined(SCREEN_LATENCY_TEST_SMOKE)
+    std::atomic<bool> surfaceRecreationRequestedForTest_{false};
+#endif
     std::atomic<std::uint64_t> nativeInputEventCount_{0};
     std::atomic<std::uint64_t> softwareSmokeDownCount_{0};
     std::atomic<std::uint64_t> softwareSmokeUpCount_{0};

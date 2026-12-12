@@ -1,5 +1,6 @@
 #include "stimulus_state.h"
 
+#include <algorithm>
 #include <cassert>
 #include <cstdint>
 #include <limits>
@@ -51,7 +52,15 @@ void testProvisionalEventsChangeTargetBeforeAcknowledgement() {
     assert(black.color == StimulusColor::Black);
     state.noteFrameResult(black, uptimeNs(kArmMs + 4), true, PresentOutcome::Success);
 
+    const std::string provisionalDiagnostics = state.diagnostics();
+    assert(provisionalDiagnostics.find("generation=1 sequence=0 input") != std::string::npos);
+    assert(provisionalDiagnostics.find("generation=1 sequence=0 frame") != std::string::npos);
     assert(state.acknowledge(1, 17));
+    const std::string acknowledgedDiagnostics = state.diagnostics();
+    assert(acknowledgedDiagnostics.find("generation=1 sequence=17 input") != std::string::npos);
+    assert(acknowledgedDiagnostics.find("generation=1 sequence=17 frame") != std::string::npos);
+    assert(acknowledgedDiagnostics.find("generation=1 sequence=0 input") == std::string::npos);
+    assert(acknowledgedDiagnostics.find("generation=1 sequence=0 frame") == std::string::npos);
     const AttemptSnapshot beforeRetry = state.snapshot();
     const std::string diagnosticsBeforeRetry = state.diagnostics();
     assert(state.acknowledge(1, 17));
@@ -68,6 +77,19 @@ void testProvisionalEventsChangeTargetBeforeAcknowledgement() {
     assert(state.closeInputIngressAfterDrain(1));
     assert(state.snapshot().phase == AttemptPhase::Sealed);
     assert(!state.snapshot().ingressOpen);
+}
+
+void testRejectedProvisionalDiagnosticsKeepZeroSequence() {
+    StimulusState state;
+    arm(state);
+    state.acceptInput(key(0, kArmMs + 1, 4, 96, 0, true, true, 0));
+    assert(state.snapshot().phase == AttemptPhase::Invalid);
+    assert(!state.acknowledge(1, 17));
+
+    const std::string diagnostics = state.diagnostics();
+    assert(diagnostics.find("generation=1 sequence=0 input") != std::string::npos);
+    assert(diagnostics.find("accepted=false") != std::string::npos);
+    assert(diagnostics.find("generation=1 sequence=17 input") == std::string::npos);
 }
 
 void testQueuedDuplicateInputPreventsSealAndEarlyDrainInvalidates() {
@@ -298,20 +320,25 @@ class FakeBackend final : public PresentationBackend {
         operations.push_back("present:" + std::to_string(slot) + ":" + std::to_string(imageIndex));
         return presentOutcome;
     }
-    std::int64_t monotonicUptimeNanos() const override { return ++clockNowNs; }
+    std::int64_t monotonicUptimeNanos() const override {
+        if (trackClockReads) operations.push_back("clock");
+        return ++clockNowNs;
+    }
 
     bool waitSucceeds = true;
     bool recordSucceeds = true;
     bool submitSucceeds = true;
+    bool trackClockReads = false;
     PresentOutcome acquireOutcome = PresentOutcome::Success;
     PresentOutcome presentOutcome = PresentOutcome::Success;
     std::uint32_t nextImage = 0;
     mutable std::int64_t clockNowNs = uptimeNs(kArmMs + 10);
-    std::vector<std::string> operations;
+    mutable std::vector<std::string> operations;
 };
 
 void testFrameCoordinatorSamplesOnlyAfterAcquireAndNeverOnInput() {
     FakeBackend backend;
+    backend.trackClockReads = true;
     StimulusState failedAttempt;
     presentBaseline(failedAttempt);
     assert(failedAttempt.arm(1, kArmMs, true, true));
@@ -319,9 +346,11 @@ void testFrameCoordinatorSamplesOnlyAfterAcquireAndNeverOnInput() {
 
     backend.acquireOutcome = PresentOutcome::OutOfDate;
     const std::uint64_t beforeAcquireFailure = failedAttempt.snapshot().successfulFrames;
-    assert(failedFrames.draw(backend, failedAttempt, uptimeNs(kArmMs + 1)) == PresentOutcome::OutOfDate);
+    assert(failedFrames.draw(backend, failedAttempt) == PresentOutcome::OutOfDate);
     assert(failedAttempt.snapshot().successfulFrames == beforeAcquireFailure);
     assert(backend.operations.size() == 2);
+    assert(std::find(backend.operations.begin(), backend.operations.end(), "clock") ==
+           backend.operations.end());
 
     StimulusState state;
     presentBaseline(state);
@@ -331,26 +360,36 @@ void testFrameCoordinatorSamplesOnlyAfterAcquireAndNeverOnInput() {
     backend.acquireOutcome = PresentOutcome::Success;
     state.acceptInput(key(0, kArmMs + 2));
     assert(backend.operations.size() == 0);
-    assert(frames.draw(backend, state, uptimeNs(kArmMs + 3)) == PresentOutcome::Success);
+    assert(frames.draw(backend, state) == PresentOutcome::Success);
     assert(backend.operations[0] == "wait:0");
     assert(backend.operations[1] == "acquire:0");
-    assert(backend.operations[2].find("record:0:") == 0);
-    assert(backend.operations[2].find(":white") != std::string::npos);
-    assert(backend.operations[3].find("submit:0:") == 0);
-    assert(backend.operations[4].find("present:0:") == 0);
+    assert(backend.operations[2] == "clock");
+    assert(backend.operations[3].find("record:0:") == 0);
+    assert(backend.operations[3].find(":white") != std::string::npos);
+    assert(backend.operations[4] == "clock");
+    assert(backend.operations[5].find("submit:0:") == 0);
+    assert(backend.operations[6].find("present:0:") == 0);
+    const std::int64_t expectedSampleTime = uptimeNs(kArmMs + 10) + 1;
+    const std::int64_t expectedSubmitTime = expectedSampleTime + 1;
+    assert(state.diagnostics().find("sample_uptime_ns=" + std::to_string(expectedSampleTime)) !=
+           std::string::npos);
+    assert(state.diagnostics().find("submit_call_uptime_ns=" + std::to_string(expectedSubmitTime)) !=
+           std::string::npos);
 
-    assert(frames.draw(backend, state, uptimeNs(kArmMs + 4)) == PresentOutcome::Success);
-    assert(backend.operations[7].find("record:1:") == 0);
-    assert(backend.operations[7].find(":white") != std::string::npos);
+    assert(frames.draw(backend, state) == PresentOutcome::Success);
+    assert(backend.operations[9] == "clock");
+    assert(backend.operations[10].find("record:1:") == 0);
+    assert(backend.operations[10].find(":white") != std::string::npos);
     assert(state.snapshot().successfulFrames == 2);
 
     state.acceptInput(key(1, kArmMs + 5));
     const auto frameCount = state.snapshot().successfulFrames;
     const auto operationCount = backend.operations.size();
-    assert(frames.draw(backend, state, uptimeNs(kArmMs + 6)) == PresentOutcome::Success);
+    assert(frames.draw(backend, state) == PresentOutcome::Success);
     assert(state.snapshot().successfulFrames == frameCount + 1);
     assert(backend.operations[operationCount].find("wait:") == 0);
-    assert(backend.operations[operationCount + 2].find(":black") != std::string::npos);
+    assert(backend.operations[operationCount + 2] == "clock");
+    assert(backend.operations[operationCount + 3].find(":black") != std::string::npos);
     assert(state.diagnostics().find("sample_uptime_ns=") != std::string::npos);
     assert(state.diagnostics().find("submit_call_uptime_ns=") != std::string::npos);
     assert(state.diagnostics().find("presentation=success") != std::string::npos);
@@ -365,7 +404,7 @@ void testFrameFailuresStopBeforeInvalidEvidenceIsRecorded() {
         FrameCoordinator frames(2);
         FakeBackend backend;
         backend.recordSucceeds = false;
-        assert(frames.draw(backend, state, uptimeNs(kArmMs + 2)) == PresentOutcome::Error);
+        assert(frames.draw(backend, state) == PresentOutcome::Error);
         assert(backend.operations[2].find("record:") == 0);
         assert(backend.operations[3].find("retire:") == 0);
         assert(backend.operations.size() == 4);
@@ -379,7 +418,7 @@ void testFrameFailuresStopBeforeInvalidEvidenceIsRecorded() {
         FrameCoordinator frames(2);
         FakeBackend backend;
         backend.submitSucceeds = false;
-        assert(frames.draw(backend, state, uptimeNs(kArmMs + 1)) == PresentOutcome::Error);
+        assert(frames.draw(backend, state) == PresentOutcome::Error);
         assert(backend.operations[3].find("submit:") == 0);
         assert(backend.operations[4].find("retire-submit:") == 0);
         assert(backend.operations.size() == 5);
@@ -393,7 +432,7 @@ void testFrameFailuresStopBeforeInvalidEvidenceIsRecorded() {
         FrameCoordinator frames(2);
         FakeBackend backend;
         backend.presentOutcome = PresentOutcome::SurfaceLost;
-        assert(frames.draw(backend, state, uptimeNs(kArmMs + 2)) == PresentOutcome::SurfaceLost);
+        assert(frames.draw(backend, state) == PresentOutcome::SurfaceLost);
         assert(state.snapshot().phase == AttemptPhase::Invalid);
         assert(!state.snapshot().whitePresented);
     }
@@ -407,7 +446,7 @@ void testFrameWaitTimeoutInvalidatesAndRecoversOnLaterPresentation() {
     FakeBackend backend;
     backend.waitSucceeds = false;
 
-    assert(frames.draw(backend, state, uptimeNs(kArmMs + 2)) == PresentOutcome::Error);
+    assert(frames.draw(backend, state) == PresentOutcome::Error);
     assert(backend.operations.size() == 1);
     assert(state.snapshot().phase == AttemptPhase::Invalid);
     assert(state.snapshot().failure == AttemptFailure::LifecycleChanged);
@@ -416,7 +455,7 @@ void testFrameWaitTimeoutInvalidatesAndRecoversOnLaterPresentation() {
 
     backend.waitSucceeds = true;
     backend.operations.clear();
-    assert(frames.draw(backend, state, uptimeNs(kArmMs + 3)) == PresentOutcome::Success);
+    assert(frames.draw(backend, state) == PresentOutcome::Success);
     assert(state.blackBaselinePresented());
     assert(!state.snapshot().whitePresented);
     assert(state.snapshot().successfulFrames == 0);
@@ -430,7 +469,7 @@ void testSuboptimalPresentationIsDiagnosticButInvalidatesMeasurement() {
     FakeBackend backend;
     backend.presentOutcome = PresentOutcome::Suboptimal;
 
-    assert(frames.draw(backend, state, uptimeNs(kArmMs + 2)) == PresentOutcome::Suboptimal);
+    assert(frames.draw(backend, state) == PresentOutcome::Suboptimal);
     assert(state.snapshot().phase == AttemptPhase::Invalid);
     assert(state.snapshot().failure == AttemptFailure::LifecycleChanged);
     assert(!state.snapshot().whitePresented);
@@ -483,6 +522,7 @@ void testArmMillisecondBoundaryRejectsAmbiguousInput() {
 
 int main() {
     testProvisionalEventsChangeTargetBeforeAcknowledgement();
+    testRejectedProvisionalDiagnosticsKeepZeroSequence();
     testQueuedDuplicateInputPreventsSealAndEarlyDrainInvalidates();
     testInvalidInputInvalidatesAttempt();
     testOrderingAndDeviceChangesAreRejected();

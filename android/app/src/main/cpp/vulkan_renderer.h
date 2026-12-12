@@ -27,7 +27,7 @@ class VulkanRenderer final : public PresentationBackend {
     bool onWindowAvailable(ANativeWindow* window);
     void onWindowTerminated();
     void requestRecreation();
-    void drawFrame(std::int64_t frameTimeNs);
+    void drawFrame();
     void shutdown();
 
     bool readyForArm() const;
@@ -35,7 +35,7 @@ class VulkanRenderer final : public PresentationBackend {
     std::uint64_t renderedFrameCount() const;
     bool maintenancePresentFencesEnabled() const;
     const char* maintenanceVariant() const;
-    const char* lastRetirementPath() const;
+    std::string lastRetirementPath() const;
     std::string configurationDiagnostics() const;
 
     bool waitForFrameSlot(std::uint32_t frameSlot) override;
@@ -64,6 +64,7 @@ class VulkanRenderer final : public PresentationBackend {
     bool createSurface();
     bool selectPhysicalDevice();
     bool createDevice();
+    bool ensureDeviceForSurface();
     bool createFrameResources();
     bool createSwapchain(VkSwapchainKHR oldSwapchain,
                          std::unique_ptr<SwapchainResources>* created);
@@ -71,12 +72,15 @@ class VulkanRenderer final : public PresentationBackend {
     bool replaceSurface();
     bool createSwapchainResources(SwapchainResources* resources);
     void destroySwapchainResources(SwapchainResources* resources);
+    void setRetirementPath(const char* path);
     bool waitForPresentFence(FrameSlot& slot);
     bool waitForSwapchainRetirement(std::uint64_t generation);
+    bool waitForDeviceIdleForRetirement(const char* operation,
+                                        const char* failureRetirementPath);
     void failTerminal(const char* reason);
     void completePresentFence(FrameSlot& slot);
     bool initializeForWindow();
-    void teardownSurface(bool terminalTeardown);
+    bool teardownSurface(bool terminalTeardown);
     void destroyDeviceResources();
     bool chooseMaintenanceExtension();
 
@@ -113,7 +117,7 @@ class VulkanRenderer final : public PresentationBackend {
     mutable std::mutex configurationMutex_;
     std::string configurationDiagnostics_ = "swapchain=not-created";
     std::string terminalFailureReason_ = "none";
-    char retirementPath_[80] = "not-used";
+    std::string retirementPath_ = "not-used";
 };
 
 }  // namespace screen_latency

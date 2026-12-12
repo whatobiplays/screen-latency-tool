@@ -57,5 +57,12 @@ else()
         )
         add_test(NAME native_input_identity_smoke_test
             COMMAND native_input_identity_smoke_test)
+
+        add_executable(vulkan_retirement_policy_test vulkan_retirement_policy_test.cpp)
+        target_include_directories(vulkan_retirement_policy_test PRIVATE
+            "${CMAKE_CURRENT_SOURCE_DIR}"
+        )
+        add_test(NAME vulkan_retirement_policy_test
+            COMMAND vulkan_retirement_policy_test)
     endif()
 endif()

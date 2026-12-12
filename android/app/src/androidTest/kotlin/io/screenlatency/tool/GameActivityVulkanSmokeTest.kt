@@ -34,6 +34,20 @@ class GameActivityVulkanSmokeTest {
             scenario.onActivity { activity ->
                 assertTrue("Software smoke mode could not enter fullscreen", activity.startSoftwareSmokeForTest())
             }
+            val framesBeforeSurfaceRecreation = snapshot(scenario).successfulVulkanFrameCount
+            scenario.onActivity { activity ->
+                assertTrue(
+                    "Smoke mode could not request native surface recreation",
+                    activity.recreateNativeSurfaceForTest(),
+                )
+            }
+            assertTrue(
+                "Vulkan FIFO rendering did not recover after native surface recreation",
+                waitUntil(scenario) { current ->
+                    current.available && current.fifoReady &&
+                        current.successfulVulkanFrameCount > framesBeforeSurfaceRecreation
+                },
+            )
             val fullscreenSettled = waitForStableFullscreen(scenario)
             var fullscreenEvidence = ""
             scenario.onActivity { activity ->
@@ -43,6 +57,13 @@ class GameActivityVulkanSmokeTest {
                 "Fullscreen system bars and Vulkan frames did not settle: " +
                     "$fullscreenEvidence snapshot=${snapshot(scenario)}",
                 fullscreenSettled,
+            )
+            assertTrue(
+                "Native surface recreation did not report its device-idle retirement path",
+                waitForDiagnostic(
+                    scenario,
+                    "renderer_retirement_path=surface-teardown-device-idle-no-present-engine-proof",
+                ),
             )
             scenario.onActivity { activity ->
                 assertTrue("Native software attempt could not be armed", activity.beginSoftwareSmokeForTest())
@@ -86,7 +107,6 @@ class GameActivityVulkanSmokeTest {
                 }
                 assertTrue("Native white-to-black attempt did not seal: $failureEvidence", sealed)
             }
-
             val finalSnapshot = snapshot(scenario)
             assertTrue(finalSnapshot.available)
             assertEquals(PHASE_SEALED, finalSnapshot.phase)
@@ -98,7 +118,6 @@ class GameActivityVulkanSmokeTest {
             assertEquals(1L, finalSnapshot.softwareSmokeUpCount)
             assertTrue("No native GameActivity key events were observed", finalSnapshot.nativeInputEventCount >= 2L)
             assertTrue("No successful Vulkan FIFO frames were observed", finalSnapshot.successfulVulkanFrameCount > 0L)
-            assertTrue(finalSnapshot.fifoReady)
             scenario.onActivity { activity ->
                 val diagnostics = activity.softwareSmokeDiagnosticsForTest()
                 assertTrue("Native input diagnostics were not retained", diagnostics.contains("input event_uptime_ns="))
@@ -106,6 +125,7 @@ class GameActivityVulkanSmokeTest {
                 assertTrue("Native presentation result was not retained", diagnostics.contains("presentation=success"))
                 assertTrue("FIFO swapchain configuration was not exposed", diagnostics.contains("present_mode=VK_PRESENT_MODE_FIFO_KHR"))
                 assertTrue("Android display mode was not exposed", diagnostics.contains("android_display_mode="))
+                assertTrue("Vulkan retirement path was not exposed", diagnostics.contains("renderer_retirement_path="))
             }
         } finally {
             scenario.close()
@@ -154,12 +174,14 @@ class GameActivityVulkanSmokeTest {
         var initialFrameCount = 0L
         while (SystemClock.uptimeMillis() < deadline) {
             var fullscreenReady = false
+            var windowFocused = false
             scenario.onActivity { activity ->
                 fullscreenReady = activity.softwareSmokeFullscreenReadyForTest()
+                windowFocused = activity.softwareSmokeWindowFocusedForTest()
             }
             val current = snapshot(scenario)
             val nowUptimeMs = SystemClock.uptimeMillis()
-            if (fullscreenReady && current.available && current.fifoReady) {
+            if (fullscreenReady && windowFocused && current.available && current.fifoReady) {
                 if (stableSinceUptimeMs == 0L) {
                     stableSinceUptimeMs = nowUptimeMs
                     initialFrameCount = current.successfulVulkanFrameCount
@@ -185,6 +207,20 @@ class GameActivityVulkanSmokeTest {
                 focused = activity.softwareSmokeWindowFocusedForTest()
             }
             if (focused) return true
+            Thread.sleep(POLL_INTERVAL_MS)
+        }
+        return false
+    }
+
+    private fun waitForDiagnostic(
+        scenario: ActivityScenario<MainActivity>,
+        expected: String,
+    ): Boolean {
+        val deadline = SystemClock.uptimeMillis() + WAIT_TIMEOUT_MS
+        while (SystemClock.uptimeMillis() < deadline) {
+            var diagnostics = ""
+            scenario.onActivity { activity -> diagnostics = activity.softwareSmokeDiagnosticsForTest() }
+            if (diagnostics.contains(expected)) return true
             Thread.sleep(POLL_INTERVAL_MS)
         }
         return false

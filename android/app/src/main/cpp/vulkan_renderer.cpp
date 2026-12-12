@@ -1,4 +1,5 @@
 #include "vulkan_renderer.h"
+#include "vulkan_retirement_policy.h"
 
 #include <android/log.h>
 #include <android/native_window.h>
@@ -77,9 +78,13 @@ VulkanRenderer::~VulkanRenderer() {
 }
 
 bool VulkanRenderer::onWindowAvailable(ANativeWindow* window) {
-    if (window == nullptr) return false;
+    if (window == nullptr || terminalFailure_) return false;
     if (window_ == window && surface_ != VK_NULL_HANDLE && activeSwapchain_ != nullptr) return true;
-    if (window_ != nullptr) onWindowTerminated();
+    if (window_ != nullptr) {
+        if (!teardownSurface(false)) return false;
+        ANativeWindow_release(window_);
+        window_ = nullptr;
+    }
     ANativeWindow_acquire(window);
     window_ = window;
     return initializeForWindow();
@@ -88,7 +93,7 @@ bool VulkanRenderer::onWindowAvailable(ANativeWindow* window) {
 void VulkanRenderer::onWindowTerminated() {
     ready_.store(false, std::memory_order_release);
     fifoReady_.store(false, std::memory_order_release);
-    teardownSurface(false);
+    if (!teardownSurface(false)) return;
     if (window_ != nullptr) {
         ANativeWindow_release(window_);
         window_ = nullptr;
@@ -102,7 +107,7 @@ void VulkanRenderer::requestRecreation() {
     stimulusState_.lifecycleChanged();
 }
 
-void VulkanRenderer::drawFrame(std::int64_t frameTimeNs) {
+void VulkanRenderer::drawFrame() {
     if (terminalFailure_ || window_ == nullptr || device_ == VK_NULL_HANDLE ||
         surface_ == VK_NULL_HANDLE) {
         return;
@@ -120,13 +125,13 @@ void VulkanRenderer::drawFrame(std::int64_t frameTimeNs) {
     }
     if (!activeSwapchain_) return;
 
-    const std::int64_t frameTimeUptimeNs = frameTimeNs >= 0 ? frameTimeNs : monotonicNowUptimeNs();
-    const PresentOutcome outcome = frameCoordinator_.draw(*this, stimulusState_, frameTimeUptimeNs);
+    const PresentOutcome outcome = frameCoordinator_.draw(*this, stimulusState_);
     stimulusState_.advanceTime(monotonicUptimeMillis());
     if (retirementWaitTimedOut_) {
         retirementWaitTimedOut_ = false;
         ready_.store(false, std::memory_order_release);
         fifoReady_.store(false, std::memory_order_release);
+        windowRecreationPending_ = true;
         return;
     }
     if (outcome == PresentOutcome::Success) {
@@ -142,7 +147,7 @@ void VulkanRenderer::drawFrame(std::int64_t frameTimeNs) {
 void VulkanRenderer::shutdown() {
     ready_.store(false, std::memory_order_release);
     fifoReady_.store(false, std::memory_order_release);
-    teardownSurface(true);
+    if (!teardownSurface(true)) return;
     destroyDeviceResources();
     if (instance_ != VK_NULL_HANDLE) {
         vkDestroyInstance(instance_, nullptr);
@@ -178,13 +183,15 @@ const char* VulkanRenderer::maintenanceVariant() const {
                                      "VK_EXT_swapchain_maintenance1";
 }
 
-const char* VulkanRenderer::lastRetirementPath() const {
+std::string VulkanRenderer::lastRetirementPath() const {
+    std::lock_guard<std::mutex> guard(configurationMutex_);
     return retirementPath_;
 }
 
 std::string VulkanRenderer::configurationDiagnostics() const {
     std::lock_guard<std::mutex> guard(configurationMutex_);
-    return configurationDiagnostics_ + "\nrenderer_terminal_reason=" + terminalFailureReason_;
+    return configurationDiagnostics_ + "\nrenderer_terminal_reason=" + terminalFailureReason_ +
+           "\nrenderer_retirement_path=" + retirementPath_;
 }
 
 std::int64_t VulkanRenderer::monotonicUptimeNanos() const {
@@ -193,6 +200,9 @@ std::int64_t VulkanRenderer::monotonicUptimeNanos() const {
 
 void VulkanRenderer::failTerminal(const char* reason) {
     terminalFailure_ = true;
+    ready_.store(false, std::memory_order_release);
+    fifoReady_.store(false, std::memory_order_release);
+    windowRecreationPending_ = false;
     std::lock_guard<std::mutex> guard(configurationMutex_);
     if (terminalFailureReason_ == "none") {
         terminalFailureReason_ = reason == nullptr ? "unspecified" : reason;
@@ -206,9 +216,7 @@ bool VulkanRenderer::initializeForWindow() {
     };
     if (!createInstance()) return failInitialization();
     if (!createSurface()) return failInitialization();
-    if (!selectPhysicalDevice()) return failInitialization();
-    if (!createDevice()) return failInitialization();
-    if (!createFrameResources()) return failInitialization();
+    if (!ensureDeviceForSurface()) return failInitialization();
     std::unique_ptr<SwapchainResources> initial;
     if (!createSwapchain(VK_NULL_HANDLE, &initial)) return failInitialization();
     activeSwapchain_ = std::move(initial);
@@ -451,7 +459,42 @@ bool VulkanRenderer::createDevice() {
     return true;
 }
 
+bool VulkanRenderer::ensureDeviceForSurface() {
+    if (terminalFailure_ || surface_ == VK_NULL_HANDLE) return false;
+
+    VkBool32 existingQueueSupportsSurface = VK_FALSE;
+    if (device_ != VK_NULL_HANDLE && physicalDevice_ != VK_NULL_HANDLE &&
+        vkGetPhysicalDeviceSurfaceSupportKHR(physicalDevice_, presentQueueFamily_, surface_,
+                                             &existingQueueSupportsSurface) == VK_SUCCESS &&
+        existingQueueSupportsSurface == VK_TRUE) {
+        return createFrameResources();
+    }
+
+    if (device_ != VK_NULL_HANDLE) {
+        __android_log_print(ANDROID_LOG_WARN, kLogTag,
+                            "Existing Vulkan device cannot present to the replacement surface; "
+                            "recreating device resources");
+        // Surface teardown established device quiescence before this queue switch.
+        destroyDeviceResources();
+        if (terminalFailure_) return false;
+    }
+    return selectPhysicalDevice() && createDevice() && createFrameResources();
+}
+
 bool VulkanRenderer::createFrameResources() {
+    bool anyFrameSlotResource = false;
+    bool allFrameSlotResources = true;
+    for (const FrameSlot& slot : frameSlots_) {
+        const bool slotReady = slot.imageAvailable != VK_NULL_HANDLE &&
+                               slot.renderComplete != VK_NULL_HANDLE;
+        anyFrameSlotResource = anyFrameSlotResource || slot.imageAvailable != VK_NULL_HANDLE ||
+                               slot.renderComplete != VK_NULL_HANDLE;
+        allFrameSlotResources = allFrameSlotResources && slotReady;
+    }
+    if (commandPool_ != VK_NULL_HANDLE || anyFrameSlotResource) {
+        return commandPool_ != VK_NULL_HANDLE && allFrameSlotResources;
+    }
+
     VkCommandPoolCreateInfo poolInfo{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
     poolInfo.queueFamilyIndex = graphicsQueueFamily_;
     poolInfo.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
@@ -772,22 +815,16 @@ bool VulkanRenderer::recreateSwapchain() {
 
 bool VulkanRenderer::replaceSurface() {
     if (window_ == nullptr) return false;
-    std::snprintf(retirementPath_, sizeof(retirementPath_),
-                  "surface-replacement-device-idle-not-present-proof");
-    teardownSurface(false);
+    if (!teardownSurface(false)) return false;
     presentResultUncertain_ = false;
     if (terminalFailure_) return false;
     if (!createSurface()) {
         failTerminal("android-surface-recreation-failed");
         return false;
     }
-    VkBool32 supported = VK_FALSE;
-    if (vkGetPhysicalDeviceSurfaceSupportKHR(physicalDevice_, presentQueueFamily_, surface_, &supported) != VK_SUCCESS ||
-        supported != VK_TRUE) {
-        __android_log_print(ANDROID_LOG_ERROR, kLogTag,
-                            "The replacement Android surface is not supported by the selected present queue");
+    if (!ensureDeviceForSurface()) {
         teardownSurface(false);
-        failTerminal("replacement-surface-not-supported");
+        failTerminal("replacement-device-initialization-failed");
         return false;
     }
     std::unique_ptr<SwapchainResources> created;
@@ -1109,20 +1146,30 @@ bool VulkanRenderer::waitForSwapchainRetirement(std::uint64_t generation) {
         }
         if (slot.presentGeneration == generation && !waitForPresentFence(slot)) return false;
     }
-    std::snprintf(retirementPath_, sizeof(retirementPath_), "same-surface-oldSwapchain-present-fences");
+    setRetirementPath("same-surface-oldSwapchain-present-fences");
     return true;
 }
 
-void VulkanRenderer::teardownSurface(bool terminalTeardown) {
+void VulkanRenderer::setRetirementPath(const char* path) {
+    std::lock_guard<std::mutex> guard(configurationMutex_);
+    retirementPath_ = path == nullptr ? "unknown" : path;
+}
+
+bool VulkanRenderer::teardownSurface(bool terminalTeardown) {
     ready_.store(false, std::memory_order_release);
     fifoReady_.store(false, std::memory_order_release);
     if (device_ != VK_NULL_HANDLE) {
         // This is a conventional queue/device idle teardown accommodation. It
         // is not a formal presentation-engine retirement proof.
-        const VkResult idleResult = vkDeviceWaitIdle(device_);
-        if (idleResult != VK_SUCCESS) logError("vkDeviceWaitIdle(surface-teardown)", idleResult);
-        std::snprintf(retirementPath_, sizeof(retirementPath_), "%s-device-idle-not-present-proof",
-                      terminalTeardown ? "terminal" : "surface-replacement");
+        const char* failurePath = terminalTeardown
+                                      ? "terminal-teardown-idle-failed-resources-retained"
+                                      : "surface-teardown-idle-failed-resources-retained";
+        if (!waitForDeviceIdleForRetirement("vkDeviceWaitIdle(surface-teardown)", failurePath)) {
+            return false;
+        }
+        setRetirementPath(terminalTeardown
+                              ? "terminal-teardown-device-idle-no-present-engine-proof"
+                              : "surface-teardown-device-idle-no-present-engine-proof");
         for (FrameSlot& slot : frameSlots_) {
             if (slot.presentComplete != VK_NULL_HANDLE) {
                 vkDestroyFence(device_, slot.presentComplete, nullptr);
@@ -1143,11 +1190,12 @@ void VulkanRenderer::teardownSurface(bool terminalTeardown) {
         surface_ = VK_NULL_HANDLE;
     }
     windowRecreationPending_ = false;
+    return true;
 }
 
 void VulkanRenderer::destroyDeviceResources() {
     if (device_ == VK_NULL_HANDLE) return;
-    vkDeviceWaitIdle(device_);
+    // Callers must first establish quiescence with teardownSurface.
     for (FrameSlot& slot : frameSlots_) {
         if (slot.presentComplete != VK_NULL_HANDLE) vkDestroyFence(device_, slot.presentComplete, nullptr);
         if (slot.renderComplete != VK_NULL_HANDLE) vkDestroyFence(device_, slot.renderComplete, nullptr);
@@ -1162,6 +1210,27 @@ void VulkanRenderer::destroyDeviceResources() {
     device_ = VK_NULL_HANDLE;
     graphicsQueue_ = VK_NULL_HANDLE;
     presentQueue_ = VK_NULL_HANDLE;
+}
+
+bool VulkanRenderer::waitForDeviceIdleForRetirement(const char* operation,
+                                                    const char* failureRetirementPath) {
+    const VkResult result = vkDeviceWaitIdle(device_);
+    const DeviceIdleDisposition disposition = classifyDeviceIdleResult(
+        static_cast<std::int32_t>(result), static_cast<std::int32_t>(VK_SUCCESS),
+        static_cast<std::int32_t>(VK_ERROR_DEVICE_LOST));
+    if (!permitsDeviceResourceRetirement(disposition)) {
+        logError(operation, result);
+        setRetirementPath(failureRetirementPath);
+        failTerminal("device-idle-wait-failed-resources-retained");
+        return false;
+    }
+    if (disposition == DeviceIdleDisposition::DeviceLost) {
+        // Vulkan treats device-lost as success when determining whether
+        // resources are still in use by the device. The renderer remains terminal.
+        logError(operation, result);
+        failTerminal("device-lost-during-resource-retirement");
+    }
+    return true;
 }
 
 }  // namespace screen_latency

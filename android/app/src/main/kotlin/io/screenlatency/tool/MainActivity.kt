@@ -452,6 +452,10 @@ class MainActivity : GameActivity() {
         return true
     }
 
+    fun recreateNativeSurfaceForTest(): Boolean =
+        softwareSmokeMode && BuildConfig.SOFTWARE_SMOKE_ENABLED &&
+            NativeStimulusBridge.requestSurfaceRecreationForTest()
+
     /** Starts an isolated software-only attempt for the API 36 framework input smoke test. */
     fun beginSoftwareSmokeForTest(): Boolean {
         if (!softwareSmokeMode || !BuildConfig.SOFTWARE_SMOKE_ENABLED) return false

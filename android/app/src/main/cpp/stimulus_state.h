@@ -168,8 +168,7 @@ class PresentationBackend {
 class FrameCoordinator {
   public:
     explicit FrameCoordinator(std::uint32_t frameSlotCount);
-    PresentOutcome draw(PresentationBackend& backend, StimulusState& state,
-                        std::int64_t sampledAtNs);
+    PresentOutcome draw(PresentationBackend& backend, StimulusState& state);
     std::uint32_t currentFrameSlot() const { return currentFrameSlot_; }
 
   private:

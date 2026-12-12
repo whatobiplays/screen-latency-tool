@@ -150,6 +150,17 @@ bool NativeRuntime::beginSoftwareSmoke(std::uint64_t generation,
 #endif
 }
 
+bool NativeRuntime::requestSurfaceRecreationForTest() {
+#if defined(SCREEN_LATENCY_TEST_SMOKE)
+    if (!softwareSmokeMode_.load(std::memory_order_acquire)) return false;
+    bool expected = false;
+    return surfaceRecreationRequestedForTest_.compare_exchange_strong(
+        expected, true, std::memory_order_release, std::memory_order_relaxed);
+#else
+    return false;
+#endif
+}
+
 std::uint64_t NativeRuntime::nativeInputEventCount() const {
     return nativeInputEventCount_.load(std::memory_order_relaxed);
 }
@@ -176,10 +187,9 @@ void NativeRuntime::handleAppCommand(android_app* app, std::int32_t command) {
     runtime->handleCommand(command);
 }
 
-void NativeRuntime::onChoreographerFrame(long frameTimeNs, void* context) {
+void NativeRuntime::onChoreographerFrame(long, void* context) {
     auto* runtime = static_cast<NativeRuntime*>(context);
     if (runtime == nullptr) return;
-    runtime->pendingFrameTimeNs_.store(frameTimeNs, std::memory_order_relaxed);
     runtime->framePending_.store(true, std::memory_order_release);
 }
 
@@ -326,7 +336,19 @@ bool NativeRuntime::associateWithFixture(const GameActivityKeyEvent& event) {
 void NativeRuntime::drawScheduledFrame() {
     if (!framePending_.exchange(false, std::memory_order_acq_rel)) return;
     if (!foreground_ || app_->window == nullptr || app_->destroyRequested != 0) return;
-    renderer_.drawFrame(pendingFrameTimeNs_.load(std::memory_order_relaxed));
+#if defined(SCREEN_LATENCY_TEST_SMOKE)
+    if (surfaceRecreationRequestedForTest_.exchange(false, std::memory_order_acq_rel)) {
+        renderer_.onWindowTerminated();
+        if (!renderer_.onWindowAvailable(app_->window)) {
+            stimulusState_.lifecycleChanged();
+            __android_log_print(ANDROID_LOG_ERROR, kLogTag,
+                                "Software smoke could not recreate the native Vulkan surface");
+            scheduleFrame();
+            return;
+        }
+    }
+#endif
+    renderer_.drawFrame();
     scheduleFrame();
 }
 
