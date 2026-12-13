@@ -167,6 +167,25 @@ class CaptureAndroidSmokeDiagnosticsTest(unittest.TestCase):
         self.assertIn(b"original bytes=262144", retained)
         self.assertTrue(retained.endswith(bytes([63]) * 90))
 
+    def test_tree_discovery_limit_fails_closed_before_copying(self):
+        source = self.root / "oversized-results"
+        source.mkdir()
+        for index in range(4):
+            (source / f"result-{index}.xml").write_text("<testsuite />\n", encoding="utf-8")
+        destination = self.root / "retained-results"
+
+        with patch.object(DIAGNOSTICS, "MAX_TREE_DISCOVERY_ENTRIES", 3):
+            with self.assertRaisesRegex(DIAGNOSTICS.CollectionFailure, "discovery limit"):
+                DIAGNOSTICS.copy_selected_tree(
+                    source,
+                    destination,
+                    category="connected_test_results",
+                    total_limit=1024,
+                    file_limit=16,
+                )
+
+        self.assertFalse(destination.exists())
+
 
 if __name__ == "__main__":
     unittest.main()

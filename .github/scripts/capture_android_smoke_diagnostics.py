@@ -29,6 +29,7 @@ MAX_REPORT_BYTES = 8 * 1024 * 1024
 MAX_LOGCAT_BYTES = 2 * 1024 * 1024
 MAX_PROCESS_LOG_BYTES = 512 * 1024
 MAX_STARTUP_LOG_BYTES = 4 * 1024 * 1024
+MAX_TREE_DISCOVERY_ENTRIES = 20_000
 TEXT_SUFFIXES = {".txt", ".log", ".xml", ".html", ".css", ".js", ".svg"}
 
 
@@ -167,7 +168,7 @@ def copy_selected_tree(
     total_limit: int,
     file_limit: int,
 ) -> list[str]:
-    """Copy selected regular files under explicit per-tree and per-file caps."""
+    """Copy selected files under traversal, per-tree, and per-file caps."""
     if source.is_symlink() or not source.is_dir():
         raise CollectionFailure(f"{category} source is unavailable")
 
@@ -180,10 +181,16 @@ def copy_selected_tree(
         selected = lambda path: path.suffix.lower() in {".html", ".css", ".js", ".svg"}
         priority = lambda path: (path.name != "index.html", path.suffix.lower(), str(path))
 
-    paths = sorted(
-        (path for path in source.rglob("*") if path.is_file() and not path.is_symlink() and selected(path)),
-        key=priority,
-    )
+    paths = []
+    discovered_entries = 0
+    for path in source.rglob("*"):
+        if discovered_entries >= MAX_TREE_DISCOVERY_ENTRIES:
+            raise CollectionFailure(f"{category} exceeds its discovery limit")
+        discovered_entries += 1
+        if path.is_symlink() or not path.is_file() or not selected(path):
+            continue
+        paths.append(path)
+    paths.sort(key=priority)
     if not paths:
         raise CollectionFailure(f"{category} contains no selected files")
 
@@ -191,6 +198,7 @@ def copy_selected_tree(
     copied_bytes = 0
     copied_files = 0
     omitted_files = 0
+    retained_suffixes = set()
     for path in paths:
         if copied_files >= file_limit or copied_bytes >= total_limit:
             omitted_files += 1
@@ -226,14 +234,10 @@ def copy_selected_tree(
         target.write_bytes(copied)
         copied_bytes += len(copied)
         copied_files += 1
+        retained_suffixes.add(path.suffix.lower())
 
     if copied_files == 0:
         raise CollectionFailure(f"{category} did not fit within its retention limits")
-    retained_suffixes = {
-        path.suffix.lower()
-        for path in destination.rglob("*")
-        if path.is_file() and not path.is_symlink()
-    }
     if category == "connected_test_results" and ".xml" not in retained_suffixes:
         raise CollectionFailure("connected Android test XML was not retained")
     if category == "connected_test_report" and ".html" not in retained_suffixes:
@@ -243,6 +247,7 @@ def copy_selected_tree(
         f"{category}=present",
         f"{category}_files={copied_files}",
         f"{category}_bytes={copied_bytes}",
+        f"{category}_discovered_entries={discovered_entries}",
         f"{category}_omitted_files={omitted_files}",
     ]
 
