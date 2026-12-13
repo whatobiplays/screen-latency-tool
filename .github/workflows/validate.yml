@@ -77,14 +77,20 @@ jobs:
         env:
           ANDROID_AVD_HOME: ${{ runner.temp }}/screen-latency-tool-avd
         run: |
+          emulator -accel-check
           emulator -avd screen-latency-api36 -no-window -no-audio -no-boot-anim \
             -gpu swiftshader_indirect -no-snapshot -wipe-data \
             > "${RUNNER_TEMP}/screen-latency-tool-emulator.log" 2>&1 &
-          timeout 300 bash -c '
+          if ! timeout 300 bash -c '
             set -e
             adb wait-for-device
             until [ "$(adb shell getprop sys.boot_completed 2>/dev/null | tr -d "\r")" = "1" ]; do sleep 2; done
-          '
-          adb shell wm dismiss-keyguard
+            adb shell wm dismiss-keyguard
+          '; then
+            echo "API 36 emulator did not become ready within 300 seconds."
+            tail -n 120 "${RUNNER_TEMP}/screen-latency-tool-emulator.log" || true
+            adb devices -l || true
+            exit 1
+          fi
       - name: Run the bounded GameActivity and Vulkan integration smoke
         run: ./android/gradlew -p android connectedSoftwareSmokeAndroidTest
