@@ -9,35 +9,43 @@ using namespace screen_latency;
 
 namespace {
 
-bool isKnownName(const char* name) {
-    return std::strcmp(name, "unavailable") == 0 ||
-           std::strcmp(name, "VK_KHR_swapchain_maintenance1") == 0 ||
-           std::strcmp(name, "VK_EXT_swapchain_maintenance1") == 0;
+bool isConsistentSnapshot(const VulkanMaintenanceDiagnostics::Snapshot& snapshot) {
+    switch (snapshot.variant) {
+        case VulkanMaintenanceDiagnostics::Variant::Unavailable:
+            return !snapshot.enabled() && std::strcmp(snapshot.name(), "unavailable") == 0;
+        case VulkanMaintenanceDiagnostics::Variant::Khr:
+            return snapshot.enabled() &&
+                   std::strcmp(snapshot.name(), "VK_KHR_swapchain_maintenance1") == 0;
+        case VulkanMaintenanceDiagnostics::Variant::Ext:
+            return snapshot.enabled() &&
+                   std::strcmp(snapshot.name(), "VK_EXT_swapchain_maintenance1") == 0;
+    }
+    return false;
 }
 
 void testPublishedValues() {
     VulkanMaintenanceDiagnostics diagnostics;
-    assert(!diagnostics.enabled());
-    assert(std::strcmp(diagnostics.name(), "unavailable") == 0);
+    auto snapshot = diagnostics.snapshot();
+    assert(isConsistentSnapshot(snapshot));
 
     diagnostics.publish(VulkanMaintenanceDiagnostics::Variant::Khr);
-    assert(diagnostics.enabled());
-    assert(std::strcmp(diagnostics.name(), "VK_KHR_swapchain_maintenance1") == 0);
+    snapshot = diagnostics.snapshot();
+    assert(isConsistentSnapshot(snapshot));
 
     diagnostics.publish(VulkanMaintenanceDiagnostics::Variant::Ext);
-    assert(diagnostics.enabled());
-    assert(std::strcmp(diagnostics.name(), "VK_EXT_swapchain_maintenance1") == 0);
+    snapshot = diagnostics.snapshot();
+    assert(isConsistentSnapshot(snapshot));
 
     diagnostics.clear();
-    assert(!diagnostics.enabled());
-    assert(std::strcmp(diagnostics.name(), "unavailable") == 0);
+    snapshot = diagnostics.snapshot();
+    assert(isConsistentSnapshot(snapshot));
 }
 
 void testConcurrentPublication() {
     VulkanMaintenanceDiagnostics diagnostics;
     std::atomic<bool> started{false};
     std::atomic<bool> finished{false};
-    std::atomic<bool> invalidName{false};
+    std::atomic<bool> inconsistentSnapshot{false};
 
     std::thread publisher([&] {
         started.store(true, std::memory_order_release);
@@ -60,13 +68,13 @@ void testConcurrentPublication() {
     while (!started.load(std::memory_order_acquire)) {
     }
     do {
-        if (!isKnownName(diagnostics.name())) {
-            invalidName.store(true, std::memory_order_relaxed);
+        if (!isConsistentSnapshot(diagnostics.snapshot())) {
+            inconsistentSnapshot.store(true, std::memory_order_relaxed);
         }
     } while (!finished.load(std::memory_order_acquire));
     publisher.join();
 
-    assert(!invalidName.load(std::memory_order_relaxed));
+    assert(!inconsistentSnapshot.load(std::memory_order_relaxed));
 }
 
 }  // namespace

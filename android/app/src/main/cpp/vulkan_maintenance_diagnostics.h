@@ -15,6 +15,26 @@ class VulkanMaintenanceDiagnostics final {
         Ext,
     };
 
+    struct Snapshot final {
+        Variant variant;
+
+        bool enabled() const noexcept {
+            return variant != Variant::Unavailable;
+        }
+
+        const char* name() const noexcept {
+            switch (variant) {
+                case Variant::Khr:
+                    return "VK_KHR_swapchain_maintenance1";
+                case Variant::Ext:
+                    return "VK_EXT_swapchain_maintenance1";
+                case Variant::Unavailable:
+                default:
+                    return "unavailable";
+            }
+        }
+    };
+
     void clear() noexcept {
         variant_.store(Variant::Unavailable, std::memory_order_release);
     }
@@ -23,24 +43,16 @@ class VulkanMaintenanceDiagnostics final {
         variant_.store(variant, std::memory_order_release);
     }
 
-    Variant snapshot() const noexcept {
-        return variant_.load(std::memory_order_acquire);
+    Snapshot snapshot() const noexcept {
+        return Snapshot{variant_.load(std::memory_order_acquire)};
     }
 
     bool enabled() const noexcept {
-        return snapshot() != Variant::Unavailable;
+        return snapshot().enabled();
     }
 
     const char* name() const noexcept {
-        switch (snapshot()) {
-            case Variant::Khr:
-                return "VK_KHR_swapchain_maintenance1";
-            case Variant::Ext:
-                return "VK_EXT_swapchain_maintenance1";
-            case Variant::Unavailable:
-            default:
-                return "unavailable";
-        }
+        return snapshot().name();
     }
 
   private:
