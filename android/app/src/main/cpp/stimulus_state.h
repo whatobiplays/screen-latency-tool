@@ -86,10 +86,12 @@ class StimulusState {
              std::uint64_t fixtureLifecycleGeneration = 0,
              std::uint64_t usbSessionGeneration = 0,
              const std::string& presentationConfiguration = {});
+    // Increasing generations keep a delayed drain from satisfying newer readiness.
     bool requestInputReadinessDrain(std::uint64_t generation);
     std::uint64_t pendingInputReadinessGeneration() const;
     bool acknowledgeInputReadinessAfterDrain(std::uint64_t generation);
     bool inputReadinessAcknowledged(std::uint64_t generation) const;
+    // Accepted down and up edges must have strictly increasing monotonic timestamps after arming.
     void acceptInput(const NativeKeyEvent& event);
     void acceptInput(const NativeKeyEvent& event, std::int64_t receivedAtUptimeNs);
     bool acknowledge(std::uint64_t generation, std::uint64_t sequence);
@@ -98,6 +100,7 @@ class StimulusState {
     bool closeInputIngressAfterDrain(std::uint64_t generation);
     void invalidate(AttemptFailure failure);
     bool invalidate(std::uint64_t generation, AttemptFailure failure);
+    // Revokes readiness and requires a newly presented black baseline before arming.
     void lifecycleChanged();
     void advanceTime(std::int64_t nowUptimeMs);
 

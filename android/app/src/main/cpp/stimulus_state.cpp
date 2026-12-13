@@ -148,7 +148,7 @@ void StimulusState::acceptInput(const NativeKeyEvent& event, std::int64_t receiv
     const bool validSource = hasSource(event.source, kGamepadSource) ||
                              hasSource(event.source, kJoystickSource);
     const bool basicInputValid = event.eventTimeUptimeNs >= 0 &&
-                                 event.eventTimeUptimeNs >= armedAtUptimeNs_ &&
+                                 event.eventTimeUptimeNs > armedAtUptimeNs_ &&
                                  event.deviceId > 0 && event.keyCode == kButtonAKeyCode &&
                                  event.repeatCount == 0 && event.fromSystem &&
                                  event.associatedWithValidatedFixture && validSource;
@@ -182,7 +182,7 @@ void StimulusState::acceptInput(const NativeKeyEvent& event, std::int64_t receiv
             invalidateLocked(AttemptFailure::DeviceChanged);
             return;
         }
-        if (event.eventTimeUptimeNs < downAtUptimeNs_) {
+        if (event.eventTimeUptimeNs <= downAtUptimeNs_) {
             appendInputDiagnosticLocked(event, false, receivedAtUptimeNs);
             invalidateLocked(AttemptFailure::DuplicateOrOutOfOrderInput);
             return;
@@ -297,6 +297,8 @@ bool StimulusState::invalidate(std::uint64_t generation, AttemptFailure failure)
 void StimulusState::lifecycleChanged() {
     std::lock_guard<std::mutex> guard(mutex_);
     invalidateLocked(AttemptFailure::LifecycleChanged);
+    pendingInputReadinessGeneration_ = 0;
+    acknowledgedReadinessGeneration_ = 0;
     blackBaselinePresented_ = false;
 }
 

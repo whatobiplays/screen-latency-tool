@@ -25,6 +25,12 @@ NativeKeyEvent key(int action, std::int64_t timeMs, int deviceId = 4, int keyCod
     return NativeKeyEvent{uptimeNs(timeMs), action, keyCode, deviceId, source, repeat, system, associated};
 }
 
+NativeKeyEvent keyAtUptimeNs(int action, std::int64_t timeNs, int deviceId = 4,
+                             int keyCode = 96, int repeat = 0, bool system = true,
+                             bool associated = true, int source = kSource) {
+    return NativeKeyEvent{timeNs, action, keyCode, deviceId, source, repeat, system, associated};
+}
+
 void presentBaseline(StimulusState& state) {
     const FrameSample sample = state.sampleForFrame(uptimeNs(kArmMs - 20));
     assert(sample.color == StimulusColor::Black);
@@ -74,7 +80,7 @@ void testQueuedInputDrainsBeforeReadinessBecomesVisible() {
     assert(state.inputReadinessAcknowledged(1));
     assert(state.arm(1, uptimeNs(kArmMs), true, true));
     assert(!state.snapshot().downSeen);
-    state.acceptInput(key(0, kArmMs));
+    state.acceptInput(key(0, kArmMs + 1));
     assert(state.snapshot().downSeen);
 }
 
@@ -709,17 +715,112 @@ void testGameActivityTimestampConversion() {
     assert(!gameActivityEventTimeToUptimeNanos(1, 1'234'567'890, nullptr));
 }
 
-void testArmBoundaryUsesNanosecondsAndAcceptsEqualTimestampEdges() {
+void testArmBoundaryRequiresStrictlyOrderedNanosecondEdges() {
+    const std::int64_t armedAtNs = uptimeNs(kArmMs);
+    {
+        StimulusState state;
+        arm(state);
+        state.acceptInput(keyAtUptimeNs(0, armedAtNs));
+        const AttemptSnapshot snapshot = state.snapshot();
+        assert(snapshot.phase == AttemptPhase::Invalid);
+        assert(snapshot.failure == AttemptFailure::InvalidInput);
+        assert(!snapshot.downSeen);
+    }
+    {
+        StimulusState state;
+        arm(state);
+        state.acceptInput(keyAtUptimeNs(0, armedAtNs + 1));
+        state.acceptInput(keyAtUptimeNs(1, armedAtNs + 1));
+        const AttemptSnapshot snapshot = state.snapshot();
+        assert(snapshot.phase == AttemptPhase::Invalid);
+        assert(snapshot.failure == AttemptFailure::DuplicateOrOutOfOrderInput);
+        assert(snapshot.downSeen && !snapshot.upSeen);
+    }
+    {
+        StimulusState state;
+        arm(state);
+        state.acceptInput(keyAtUptimeNs(0, armedAtNs + 1));
+        state.acceptInput(keyAtUptimeNs(1, armedAtNs + 2));
+        const AttemptSnapshot snapshot = state.snapshot();
+        assert(snapshot.phase == AttemptPhase::AwaitingAcknowledgement);
+        assert(snapshot.downSeen && snapshot.upSeen);
+    }
+}
+
+void testLifecycleChangeRevokesPendingReadinessUntilFreshBlackBaseline() {
     StimulusState state;
-    arm(state);
-    NativeKeyEvent down{uptimeNs(kArmMs), 0, 96, 4, kSource, 0, true, true};
-    NativeKeyEvent up{uptimeNs(kArmMs), 1, 96, 4, kSource, 0, true, true};
-    state.acceptInput(down);
-    state.acceptInput(up);
-    const AttemptSnapshot snapshot = state.snapshot();
-    assert(snapshot.phase == AttemptPhase::AwaitingAcknowledgement);
-    assert(snapshot.downSeen && snapshot.upSeen);
-    assert(state.diagnostics().find("event_uptime_ns=1000000000") != std::string::npos);
+    presentBaseline(state);
+    assert(state.requestInputReadinessDrain(1));
+    assert(state.pendingInputReadinessGeneration() == 1);
+
+    state.lifecycleChanged();
+
+    assert(state.pendingInputReadinessGeneration() == 0);
+    bool staleDrainRan = false;
+    assert(!drainInputBeforeReadinessAcknowledgement(state, 1, [&] {
+        staleDrainRan = true;
+    }));
+    assert(!staleDrainRan);
+    assert(!state.acknowledgeInputReadinessAfterDrain(1));
+    assert(!state.inputReadinessAcknowledged(1));
+    assert(!state.blackBaselinePresented());
+    assert(!state.arm(1, uptimeNs(kArmMs), true, true));
+
+    const FrameSample baseline = state.sampleForFrame(uptimeNs(kArmMs + 1));
+    assert(baseline.color == StimulusColor::Black);
+    state.noteFrameResult(baseline, uptimeNs(kArmMs + 2), true, PresentOutcome::Success);
+    assert(state.blackBaselinePresented());
+    assert(!state.requestInputReadinessDrain(1));
+    acknowledgeInputReadiness(state, 2);
+    assert(state.arm(2, uptimeNs(kArmMs + 3), true, true));
+}
+
+void testLifecycleChangeRevokesAcknowledgedReadinessUntilFreshBlackBaseline() {
+    StimulusState state;
+    presentBaseline(state);
+    acknowledgeInputReadiness(state, 1);
+    assert(state.inputReadinessAcknowledged(1));
+
+    state.lifecycleChanged();
+
+    assert(!state.inputReadinessAcknowledged(1));
+    assert(!state.blackBaselinePresented());
+    assert(!state.arm(1, uptimeNs(kArmMs), true, true));
+
+    const FrameSample baseline = state.sampleForFrame(uptimeNs(kArmMs + 1));
+    assert(baseline.color == StimulusColor::Black);
+    state.noteFrameResult(baseline, uptimeNs(kArmMs + 2), true, PresentOutcome::Success);
+    assert(state.blackBaselinePresented());
+    assert(!state.arm(1, uptimeNs(kArmMs + 3), true, true));
+    acknowledgeInputReadiness(state, 2);
+    assert(state.arm(2, uptimeNs(kArmMs + 4), true, true));
+}
+
+void testStaleDrainCannotAcknowledgeNewLifecycleGeneration() {
+    StimulusState state;
+    presentBaseline(state);
+    assert(state.requestInputReadinessDrain(1));
+
+    bool staleDrainRan = false;
+    const bool staleAcknowledgement = drainInputBeforeReadinessAcknowledgement(
+        state, 1, [&] {
+            staleDrainRan = true;
+            state.lifecycleChanged();
+
+            const FrameSample baseline = state.sampleForFrame(uptimeNs(kArmMs + 1));
+            assert(baseline.color == StimulusColor::Black);
+            state.noteFrameResult(baseline, uptimeNs(kArmMs + 2), true,
+                                  PresentOutcome::Success);
+            assert(state.requestInputReadinessDrain(2));
+        });
+
+    assert(staleDrainRan);
+    assert(!staleAcknowledgement);
+    assert(!state.inputReadinessAcknowledged(1));
+    assert(!state.inputReadinessAcknowledged(2));
+    assert(state.pendingInputReadinessGeneration() == 2);
+    assert(state.acknowledgeInputReadinessAfterDrain(2));
+    assert(state.arm(2, uptimeNs(kArmMs + 3), true, true));
 }
 
 void testPreArmInputEarlierWithinSameMillisecondIsRejected() {
@@ -764,5 +865,8 @@ int main() {
     testPreAcknowledgementPressAndReleaseReconcileAfterUsbCompletion();
     testGameActivityTimestampConversion();
     testPreArmInputEarlierWithinSameMillisecondIsRejected();
-    testArmBoundaryUsesNanosecondsAndAcceptsEqualTimestampEdges();
+    testArmBoundaryRequiresStrictlyOrderedNanosecondEdges();
+    testLifecycleChangeRevokesPendingReadinessUntilFreshBlackBaseline();
+    testLifecycleChangeRevokesAcknowledgedReadinessUntilFreshBlackBaseline();
+    testStaleDrainCannotAcknowledgeNewLifecycleGeneration();
 }
