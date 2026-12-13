@@ -212,8 +212,21 @@ void StimulusState::invalidate(AttemptFailure failure) {
 
 bool StimulusState::invalidate(std::uint64_t generation, AttemptFailure failure) {
     std::lock_guard<std::mutex> guard(mutex_);
-    if (generation == 0 || generation != generation_ || !isAttemptOpenLocked()) return false;
-    invalidateLocked(failure == AttemptFailure::None ? AttemptFailure::LifecycleChanged : failure);
+    if (generation == 0 || generation != generation_ ||
+        (!isAttemptOpenLocked() && phase_ != AttemptPhase::Sealed)) {
+        return false;
+    }
+    const AttemptFailure reason = failure == AttemptFailure::None
+                                      ? AttemptFailure::LifecycleChanged
+                                      : failure;
+    if (phase_ == AttemptPhase::Sealed) {
+        phase_ = AttemptPhase::Invalid;
+        failure_ = reason;
+        inputIngressOpen_ = false;
+        blackBaselinePresented_ = false;
+    } else {
+        invalidateLocked(reason);
+    }
     return true;
 }
 

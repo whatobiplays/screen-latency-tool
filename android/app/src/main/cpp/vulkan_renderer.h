@@ -56,6 +56,7 @@ class VulkanRenderer final : public PresentationBackend {
     struct FrameSlot {
         VkSemaphore imageAvailable = VK_NULL_HANDLE;
         VkFence renderComplete = VK_NULL_HANDLE;
+    VkFence imageAcquired = VK_NULL_HANDLE;
     };
 
     bool createInstance();

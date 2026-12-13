@@ -494,9 +494,11 @@ bool VulkanRenderer::createFrameResources() {
     bool allFrameSlotResources = true;
     for (const FrameSlot& slot : frameSlots_) {
         const bool slotReady = slot.imageAvailable != VK_NULL_HANDLE &&
-                               slot.renderComplete != VK_NULL_HANDLE;
+                               slot.renderComplete != VK_NULL_HANDLE &&
+                               slot.imageAcquired != VK_NULL_HANDLE;
         anyFrameSlotResource = anyFrameSlotResource || slot.imageAvailable != VK_NULL_HANDLE ||
-                               slot.renderComplete != VK_NULL_HANDLE;
+                               slot.renderComplete != VK_NULL_HANDLE ||
+                               slot.imageAcquired != VK_NULL_HANDLE;
         allFrameSlotResources = allFrameSlotResources && slotReady;
     }
     if (commandPool_ != VK_NULL_HANDLE || anyFrameSlotResource) {
@@ -526,6 +528,13 @@ bool VulkanRenderer::createFrameResources() {
             logError("vkCreateFence(render-complete)", result);
             return false;
         }
+        fenceInfo.flags = 0;
+        result = vkCreateFence(device_, &fenceInfo, nullptr, &slot.imageAcquired);
+        if (result != VK_SUCCESS) {
+            logError("vkCreateFence(image-acquired)", result);
+            return false;
+        }
+        fenceInfo.flags = VK_FENCE_CREATE_SIGNALED_BIT;
     }
     return true;
 }
@@ -904,12 +913,30 @@ bool VulkanRenderer::waitForFrameSlot(std::uint32_t frameSlot) {
 
 PresentOutcome VulkanRenderer::acquire(std::uint32_t frameSlot, std::uint32_t* imageIndex) {
     if (activeSwapchain_ == nullptr || frameSlot >= kFrameSlotCount || imageIndex == nullptr) return PresentOutcome::Error;
+    FrameSlot& slot = frameSlots_[frameSlot];
+    VkResult resetResult = vkResetFences(device_, 1, &slot.imageAcquired);
+    if (resetResult != VK_SUCCESS) {
+        logError("vkResetFences(image-acquired)", resetResult);
+        failTerminal("image-acquire-fence-reset-failed");
+        return PresentOutcome::Error;
+    }
     const VkResult result = vkAcquireNextImageKHR(device_, activeSwapchain_->handle,
                                                   kFenceWaitTimeoutNs,
-                                                  frameSlots_[frameSlot].imageAvailable, VK_NULL_HANDLE,
+                                                  slot.imageAvailable, slot.imageAcquired,
                                                   imageIndex);
     const bool acquired = result == VK_SUCCESS || result == VK_SUBOPTIMAL_KHR;
     if (acquired) {
+        const VkResult acquireFenceResult = vkWaitForFences(
+            device_, 1, &slot.imageAcquired, VK_TRUE, kFenceWaitTimeoutNs);
+        if (acquireFenceResult != VK_SUCCESS) {
+            if (acquireFenceResult == VK_TIMEOUT) retirementWaitTimedOut_ = true;
+            logError("vkWaitForFences(image-acquired)", acquireFenceResult);
+            // Keep the returned image and its synchronization alive until
+            // acquisition completion can be established.
+            acquiredImageResourcesRetained_ = true;
+            failTerminal("image-acquire-fence-unconfirmed-resources-retained");
+            return PresentOutcome::Error;
+        }
         if (maintenancePresentFencesEnabled_ &&
             !waitForPresentFence(*activeSwapchain_, *imageIndex)) {
             presentResultUncertain_ = true;
@@ -921,9 +948,9 @@ PresentOutcome VulkanRenderer::acquire(std::uint32_t frameSlot, std::uint32_t* i
         }
         if (!retiredSwapchains_.empty() && coreDeferredRetirementProven(
                 activeSwapchain_->firstPresentedImage, *imageIndex,
-                std::numeric_limits<std::uint32_t>::max())) {
-            // FIFO ordering plus reacquisition of the first new-generation image
-            // proves the prior queued generation has drained for this renderer.
+                std::numeric_limits<std::uint32_t>::max(), true)) {
+            // The first new-generation FIFO presentation has completed; its
+            // queue position also drains presentations from earlier generations.
             for (auto& retired : retiredSwapchains_) destroySwapchainResources(retired.get());
             retiredSwapchains_.clear();
             setRetirementPath("same-surface-core-deferred-fifo-reacquire-retired");
@@ -933,6 +960,9 @@ PresentOutcome VulkanRenderer::acquire(std::uint32_t frameSlot, std::uint32_t* i
     if (result == VK_ERROR_OUT_OF_DATE_KHR) return PresentOutcome::OutOfDate;
     if (result == VK_ERROR_SURFACE_LOST_KHR) return PresentOutcome::SurfaceLost;
     logError("vkAcquireNextImageKHR", result);
+    if (result == VK_ERROR_DEVICE_LOST) {
+        failTerminal("device-lost-during-image-acquire");
+    }
     return PresentOutcome::Error;
 }
 
@@ -943,6 +973,7 @@ bool VulkanRenderer::record(std::uint32_t frameSlot, std::uint32_t imageIndex, S
     VkResult result = vkResetCommandBuffer(command, 0);
     if (result != VK_SUCCESS) {
         logError("vkResetCommandBuffer", result);
+        if (result == VK_ERROR_DEVICE_LOST) failTerminal("device-lost-resetting-command-buffer");
         return false;
     }
     VkCommandBufferBeginInfo beginInfo{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
@@ -950,6 +981,7 @@ bool VulkanRenderer::record(std::uint32_t frameSlot, std::uint32_t imageIndex, S
     result = vkBeginCommandBuffer(command, &beginInfo);
     if (result != VK_SUCCESS) {
         logError("vkBeginCommandBuffer", result);
+        if (result == VK_ERROR_DEVICE_LOST) failTerminal("device-lost-beginning-command-buffer");
         return false;
     }
     VkClearValue clear{};
@@ -966,6 +998,7 @@ bool VulkanRenderer::record(std::uint32_t frameSlot, std::uint32_t imageIndex, S
     result = vkEndCommandBuffer(command);
     if (result != VK_SUCCESS) {
         logError("vkEndCommandBuffer", result);
+        if (result == VK_ERROR_DEVICE_LOST) failTerminal("device-lost-ending-command-buffer");
         return false;
     }
     return true;
@@ -1014,6 +1047,12 @@ void VulkanRenderer::retireAfterSubmitFailure(std::uint32_t frameSlot, std::uint
 void VulkanRenderer::recoverAcquiredImage(std::uint32_t frameSlot,
                                           std::uint32_t imageIndex,
                                           const char* terminalReason) {
+    if (!mayAttemptAcquiredImageRecovery(terminalFailure_)) {
+        // Device loss and other terminal renderer failures forbid more queue,
+        // command-buffer, or presentation work. Retain the acquired owners.
+        acquiredImageResourcesRetained_ = true;
+        return;
+    }
     if (activeSwapchain_ == nullptr || frameSlot >= kFrameSlotCount ||
         imageIndex >= activeSwapchain_->images.size()) {
         failTerminal("invalid-acquired-image-recovery-state");
@@ -1066,6 +1105,11 @@ PresentOutcome VulkanRenderer::present(std::uint32_t frameSlot, std::uint32_t im
         VkResult createResult = vkCreateFence(device_, &fenceInfo, nullptr, &presentFence);
         if (createResult != VK_SUCCESS) {
             logError("vkCreateFence(present-retirement)", createResult);
+            if (createResult == VK_ERROR_DEVICE_LOST) {
+                acquiredImageResourcesRetained_ = true;
+                failTerminal("device-lost-creating-present-fence");
+                return PresentOutcome::Error;
+            }
             presentResultUncertain_ = true;
             const VkResult releaseResult = vkQueuePresentKHR(presentQueue_, &presentInfo);
             if (releaseResult == VK_SUCCESS || releaseResult == VK_SUBOPTIMAL_KHR) {
@@ -1108,6 +1152,10 @@ PresentOutcome VulkanRenderer::present(std::uint32_t frameSlot, std::uint32_t im
         activeSwapchain_->presentCompletionUnknown[imageIndex] = true;
     }
     presentResultUncertain_ = true;
+    if (result == VK_ERROR_DEVICE_LOST) {
+        acquiredImageResourcesRetained_ = true;
+        failTerminal("device-lost-during-present");
+    }
     if (result == VK_ERROR_OUT_OF_DATE_KHR) return PresentOutcome::OutOfDate;
     if (result == VK_ERROR_SURFACE_LOST_KHR) return PresentOutcome::SurfaceLost;
     logError("vkQueuePresentKHR", result);
@@ -1116,7 +1164,7 @@ PresentOutcome VulkanRenderer::present(std::uint32_t frameSlot, std::uint32_t im
 
 bool VulkanRenderer::releaseAcquiredImage(std::uint32_t frameSlot,
                                           std::uint32_t imageIndex) {
-    if (!maintenancePresentFencesEnabled_ || !activeSwapchain_ ||
+    if (terminalFailure_ || !maintenancePresentFencesEnabled_ || !activeSwapchain_ ||
         frameSlot >= kFrameSlotCount || imageIndex >= activeSwapchain_->images.size()) {
         return false;
     }
@@ -1164,6 +1212,9 @@ bool VulkanRenderer::waitForPresentFence(SwapchainResources& swapchain,
     if (result != VK_SUCCESS) {
         if (result == VK_TIMEOUT) retirementWaitTimedOut_ = true;
         logError("vkWaitForFences(present-retirement)", result);
+        if (result == VK_ERROR_DEVICE_LOST) {
+            failTerminal("device-lost-waiting-present-fence");
+        }
         return false;
     }
     completePresentFence(swapchain, imageIndex);
@@ -1261,6 +1312,7 @@ void VulkanRenderer::destroyDeviceResources() {
     // Callers must first establish quiescence with teardownSurface.
     for (FrameSlot& slot : frameSlots_) {
         if (slot.renderComplete != VK_NULL_HANDLE) vkDestroyFence(device_, slot.renderComplete, nullptr);
+        if (slot.imageAcquired != VK_NULL_HANDLE) vkDestroyFence(device_, slot.imageAcquired, nullptr);
         if (slot.imageAvailable != VK_NULL_HANDLE) vkDestroySemaphore(device_, slot.imageAvailable, nullptr);
         slot = FrameSlot{};
     }

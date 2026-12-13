@@ -783,13 +783,15 @@ class AndroidUsbVendorProbe(
     }
 
     private fun invalidateNativeStimulusLifecycle() {
-        val lease = synchronized(stateLock) {
+        synchronized(stateLock) {
             fixtureLifecycleGeneration += 1
-            nativeStimulusLease?.takeUnless { it.lifecycleInvalidated }?.also {
-                it.lifecycleInvalidated = true
+            val lease = nativeStimulusLease?.takeUnless { it.lifecycleInvalidated }
+            if (lease != null) {
+                lease.lifecycleInvalidated = true
+                // Hold the lease lock until native generation invalidation finishes.
+                lease.invalidateNative.invoke(lease.attemptGeneration)
             }
         }
-        lease?.invalidateNative?.invoke(lease.attemptGeneration)
     }
 
     private fun invalidateForReenumeration(attached: Boolean) {

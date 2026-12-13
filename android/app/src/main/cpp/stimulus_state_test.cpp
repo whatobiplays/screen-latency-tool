@@ -512,6 +512,25 @@ void testOneFrameInFlightAndAttemptScopedLifecycleInvalidation() {
     assert(state.diagnostics().find("usb_session_generation=23") != std::string::npos);
     assert(state.invalidate(1, AttemptFailure::LifecycleChanged));
     assert(state.snapshot().failure == AttemptFailure::LifecycleChanged);
+
+    StimulusState sealingState;
+    arm(sealingState);
+    assert(sealingState.acknowledge(1, 29));
+    sealingState.acceptInput(key(0, kArmMs + 1));
+    const FrameSample white = sealingState.sampleForFrame(uptimeNs(kArmMs + 2));
+    sealingState.noteFrameResult(white, white.sampledAtUptimeNs + 1, true,
+                                 PresentOutcome::Success);
+    sealingState.acceptInput(key(1, kArmMs + 3));
+    const FrameSample black = sealingState.sampleForFrame(uptimeNs(kArmMs + 4));
+    sealingState.noteFrameResult(black, black.sampledAtUptimeNs + 1, true,
+                                 PresentOutcome::Success);
+    assert(sealingState.finishUsb(1, true, kArmMs + 5));
+    assert(sealingState.closeInputIngressAfterDrain(1));
+    assert(sealingState.snapshot().phase == AttemptPhase::Sealed);
+    assert(!sealingState.invalidate(2, AttemptFailure::LifecycleChanged));
+    assert(sealingState.invalidate(1, AttemptFailure::LifecycleChanged));
+    assert(sealingState.snapshot().phase == AttemptPhase::Invalid);
+    assert(sealingState.snapshot().failure == AttemptFailure::LifecycleChanged);
 }
 
 void testInputReceiptAndUsbCompletionTimestampsAreValidated() {

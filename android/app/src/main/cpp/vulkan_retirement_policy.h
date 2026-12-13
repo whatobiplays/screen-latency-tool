@@ -30,6 +30,10 @@ enum class AcquiredImageRecoveryPath {
     RetainAndFail,
 };
 
+constexpr bool mayAttemptAcquiredImageRecovery(bool rendererTerminal) noexcept {
+    return !rendererTerminal;
+}
+
 enum class SwapchainRecreationPath {
     PresentFenceRetirement,
     CoreDeferredRetirement,
@@ -49,8 +53,10 @@ constexpr SwapchainRecreationPath chooseSwapchainRecreationPath(
 
 constexpr bool coreDeferredRetirementProven(std::uint32_t firstPresentedImage,
                                             std::uint32_t acquiredImage,
-                                            std::uint32_t noImage) noexcept {
-    return firstPresentedImage != noImage && firstPresentedImage == acquiredImage;
+                                            std::uint32_t noImage,
+                                            bool acquisitionFenceSignaled) noexcept {
+    return acquisitionFenceSignaled && firstPresentedImage != noImage &&
+           firstPresentedImage == acquiredImage;
 }
 
 constexpr AcquiredImageRecoveryPath chooseAcquiredImageRecoveryPath(
