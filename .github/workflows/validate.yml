@@ -82,16 +82,13 @@ jobs:
             echo "Android emulator binary is missing: ${emulator_path}"
             exit 1
           fi
-          runner_user="$(id -un)"
           emulator_log="${RUNNER_TEMP}/screen-latency-tool-emulator.log"
           : > "${emulator_log}"
-          sudo -n -u "${runner_user}" -g kvm -- "${emulator_path}" -accel-check
-          sudo -n -u "${runner_user}" -g kvm -- /usr/bin/env \
-            "PATH=${PATH}" \
-            "ANDROID_HOME=${ANDROID_HOME}" \
-            "ANDROID_SDK_ROOT=${ANDROID_SDK_ROOT}" \
-            "ANDROID_AVD_HOME=${ANDROID_AVD_HOME}" \
-            "${emulator_path}" -avd screen-latency-api36 -no-window -no-audio -no-boot-anim \
+          if ! "${emulator_path}" -accel-check; then
+            echo "API 36 emulator hardware acceleration is unavailable to this runner."
+            exit 1
+          fi
+          "${emulator_path}" -avd screen-latency-api36 -no-window -no-audio -no-boot-anim \
             -gpu swiftshader_indirect -no-snapshot -wipe-data \
             2>&1 | tee "${emulator_log}" >/dev/null &
           if timeout 300 bash -c '
