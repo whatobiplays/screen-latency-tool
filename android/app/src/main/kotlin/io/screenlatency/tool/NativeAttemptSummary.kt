@@ -3,6 +3,24 @@ package io.screenlatency.tool
 private const val MAX_RETAINED_ATTEMPT_SUMMARIES = 4
 private const val ATTEMPT_SUMMARY_BEGIN = "attempt_summary_begin generation="
 
+/** Returns a generation beyond both saved attempts and the process counter. */
+internal fun nextNativeOperationGeneration(
+    lastIssuedGeneration: Long,
+    restoredAttemptSummary: String,
+    uptimeNanos: Long,
+): Long {
+    val restoredHighWatermark = restoredAttemptSummary.lineSequence()
+        .filter { it.startsWith(ATTEMPT_SUMMARY_BEGIN) }
+        .mapNotNull {
+            it.substringAfter(ATTEMPT_SUMMARY_BEGIN).substringBefore(' ').toLongOrNull()
+        }
+        .filter { it > 0L }
+        .maxOrNull() ?: 0L
+    val highWatermark = maxOf(lastIssuedGeneration, restoredHighWatermark)
+    check(highWatermark < Long.MAX_VALUE) { "Native operation generation is exhausted" }
+    return maxOf(1L, uptimeNanos, highWatermark + 1L)
+}
+
 /** Keeps complete summaries for the newest attempts when Activity state is restored. */
 internal fun mergeNativeAttemptSummaries(previous: String, current: String): String {
     val summaries = linkedMapOf<String, String>()

@@ -7,6 +7,40 @@ import org.junit.Test
 
 class NativeAttemptSummaryTest {
     @Test
+    fun restoredSummaryAdvancesGenerationAfterProcessRestart() {
+        val previous = """
+            attempt_summary_begin generation=41 sequence=9 phase=sealed failure=none terminal=true
+            summary_input_down event_uptime_ns=100 received_at_uptime_ns=101 device=4 source=1025
+            attempt_summary_end generation=41
+        """.trimIndent()
+
+        val nextGeneration = nextNativeOperationGeneration(
+            lastIssuedGeneration = 3,
+            restoredAttemptSummary = previous,
+            uptimeNanos = 10,
+        )
+        val current = """
+            attempt_summary_begin generation=$nextGeneration sequence=10 phase=sealed failure=none terminal=true
+            summary_input_down event_uptime_ns=200 received_at_uptime_ns=201 device=4 source=1025
+            attempt_summary_end generation=$nextGeneration
+        """.trimIndent()
+
+        val merged = mergeNativeAttemptSummaries(previous, current)
+
+        assertEquals(42L, nextGeneration)
+        assertTrue(merged.contains("attempt_summary_begin generation=41"))
+        assertTrue(merged.contains("event_uptime_ns=100"))
+        assertTrue(merged.contains("attempt_summary_begin generation=42"))
+        assertTrue(merged.contains("event_uptime_ns=200"))
+    }
+
+    @Test
+    fun generationUsesNanosecondClockAndProcessHighWatermark() {
+        assertEquals(500L, nextNativeOperationGeneration(499, "", 500))
+        assertEquals(501L, nextNativeOperationGeneration(500, "", 100))
+    }
+
+    @Test
     fun retainsCompleteMetadataBearingAttemptBlocks() {
         val summary = """
             critical_attempt_summaries dropped=0

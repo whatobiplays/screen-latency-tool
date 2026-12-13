@@ -37,7 +37,17 @@ private const val MAX_SAVED_NATIVE_DIAGNOSTICS_CHARS = 16_384
 private const val NATIVE_INPUT_READINESS_TIMEOUT_MS = 2_000L
 private val PROCESS_OPERATION_GENERATION = AtomicLong()
 
-private fun nextOperationGeneration(): Long = PROCESS_OPERATION_GENERATION.incrementAndGet()
+private fun nextOperationGeneration(restoredAttemptSummary: String = ""): Long {
+    while (true) {
+        val previous = PROCESS_OPERATION_GENERATION.get()
+        val next = nextNativeOperationGeneration(
+            lastIssuedGeneration = previous,
+            restoredAttemptSummary = restoredAttemptSummary,
+            uptimeNanos = System.nanoTime(),
+        )
+        if (PROCESS_OPERATION_GENERATION.compareAndSet(previous, next)) return next
+    }
+}
 
 /** Hosts the manual USB discovery, pulse, and diagnostic screen. */
 class MainActivity : GameActivity() {
@@ -78,6 +88,7 @@ class MainActivity : GameActivity() {
         restoredNativeAttemptSummary = savedInstanceState
             ?.getString(SAVED_NATIVE_ATTEMPT_SUMMARY)
             .orEmpty()
+        operationGeneration = nextOperationGeneration(restoredNativeAttemptSummary)
         probe = AndroidUsbVendorProbe(applicationContext)
         originalSystemUiVisibility = window.decorView.systemUiVisibility
         diagnosticOverlay = createContent()
@@ -373,7 +384,7 @@ class MainActivity : GameActivity() {
                 if (!isCurrent(generation) || !nativeInputMode) return@runNativeStimulusPulse false
                 NativeStimulusBridge.armAttempt(
                     generation,
-                    SystemClock.uptimeNanos(),
+                    System.nanoTime(),
                     preflight.fixtureLifecycleGeneration,
                     preflight.usbSessionGeneration,
                 )
@@ -555,7 +566,7 @@ class MainActivity : GameActivity() {
         if (!softwareSmokeInputReadinessAcknowledgedForTest() || softwareSmokeAttemptArmed) return false
         softwareSmokeAttemptArmed = NativeStimulusBridge.beginSoftwareSmoke(
             operationGeneration,
-            SystemClock.uptimeNanos(),
+            System.nanoTime(),
         )
         return softwareSmokeAttemptArmed
     }
