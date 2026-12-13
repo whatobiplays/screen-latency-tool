@@ -32,7 +32,9 @@ import io.screenlatency.tool.usb.ProbeDiscovery
 import io.screenlatency.tool.usb.UsbCandidate
 
 private const val SAVED_NATIVE_DIAGNOSTICS = "native_diagnostics"
+private const val SAVED_NATIVE_ATTEMPT_SUMMARY = "native_attempt_summary"
 private const val MAX_SAVED_NATIVE_DIAGNOSTICS_CHARS = 16_384
+private const val NATIVE_INPUT_READINESS_TIMEOUT_MS = 2_000L
 private val PROCESS_OPERATION_GENERATION = AtomicLong()
 
 private fun nextOperationGeneration(): Long = PROCESS_OPERATION_GENERATION.incrementAndGet()
@@ -62,13 +64,19 @@ class MainActivity : GameActivity() {
     @Volatile private var nativeInputMode = false
     private var nativeInputDrainRequested = false
     private var softwareSmokeMode = false
+    private var softwareSmokeReadinessRequested = false
+    private var softwareSmokeAttemptArmed = false
     private var originalSystemUiVisibility = 0
     private var restoredNativeDiagnostics = ""
+    private var restoredNativeAttemptSummary = ""
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         restoredNativeDiagnostics = savedInstanceState
             ?.getString(SAVED_NATIVE_DIAGNOSTICS)
+            .orEmpty()
+        restoredNativeAttemptSummary = savedInstanceState
+            ?.getString(SAVED_NATIVE_ATTEMPT_SUMMARY)
             .orEmpty()
         probe = AndroidUsbVendorProbe(applicationContext)
         originalSystemUiVisibility = window.decorView.systemUiVisibility
@@ -142,6 +150,13 @@ class MainActivity : GameActivity() {
         val currentDiagnostics = if (::probe.isInitialized) {
             NativeStimulusBridge.attemptDiagnostics()
         } else "native_runtime=unavailable"
+        val currentAttemptSummary = if (::probe.isInitialized) {
+            NativeStimulusBridge.attemptSummary()
+        } else ""
+        restoredNativeAttemptSummary = mergeNativeAttemptSummaries(
+            restoredNativeAttemptSummary,
+            currentAttemptSummary,
+        )
         val matcherDiagnostics = if (::gamepadStatus.isInitialized) {
             "android_gamepad_diagnostic=${gamepadStatus.text}"
         } else ""
@@ -150,6 +165,7 @@ class MainActivity : GameActivity() {
             .joinToString("\n")
             .takeLast(MAX_SAVED_NATIVE_DIAGNOSTICS_CHARS)
         outState.putString(SAVED_NATIVE_DIAGNOSTICS, restoredNativeDiagnostics)
+        outState.putString(SAVED_NATIVE_ATTEMPT_SUMMARY, restoredNativeAttemptSummary)
         super.onSaveInstanceState(outState)
     }
 
@@ -347,9 +363,17 @@ class MainActivity : GameActivity() {
                 if (!isCurrent(generation) || !nativeInputMode) {
                     throw IllegalStateException("The native stimulus generation was cancelled before E002")
                 }
+                if (!NativeStimulusBridge.requestInputReadinessAndWait(
+                        generation,
+                        NATIVE_INPUT_READINESS_TIMEOUT_MS,
+                    )
+                ) {
+                    throw IllegalStateException("Native GameActivity input was not drained before E002")
+                }
+                if (!isCurrent(generation) || !nativeInputMode) return@runNativeStimulusPulse false
                 NativeStimulusBridge.armAttempt(
                     generation,
-                    SystemClock.uptimeMillis(),
+                    SystemClock.uptimeNanos(),
                     preflight.fixtureLifecycleGeneration,
                     preflight.usbSessionGeneration,
                 )
@@ -485,6 +509,11 @@ class MainActivity : GameActivity() {
         !probeClosed && ::probe.isInitialized &&
             probe.associateNativeGamepadEvent(deviceId, source, fromSystem)
 
+    /** Releases the generation-specific waiter without taking the USB coordinator lock. */
+    fun onNativeInputReadinessAcknowledged(generation: Long) {
+        NativeStimulusBridge.onNativeInputReadinessAcknowledged(generation)
+    }
+
     fun softwareSmokeWindowFocusedForTest(): Boolean =
         BuildConfig.SOFTWARE_SMOKE_ENABLED && window.decorView.hasWindowFocus()
 
@@ -509,7 +538,26 @@ class MainActivity : GameActivity() {
         nativeInputDrainRequested = false
         val generation = nextOperationGeneration().also { operationGeneration = it }
         pulseRunning = true
-        return NativeStimulusBridge.beginSoftwareSmoke(generation, SystemClock.uptimeMillis())
+        softwareSmokeAttemptArmed = false
+        softwareSmokeReadinessRequested = NativeStimulusBridge.requestInputReadiness(generation)
+        if (!softwareSmokeReadinessRequested) {
+            pulseRunning = false
+            nativeInputMode = false
+        }
+        return softwareSmokeReadinessRequested
+    }
+
+    fun softwareSmokeInputReadinessAcknowledgedForTest(): Boolean =
+        softwareSmokeReadinessRequested &&
+            NativeStimulusBridge.inputReadinessAcknowledged(operationGeneration)
+
+    fun armSoftwareSmokeAfterReadinessForTest(): Boolean {
+        if (!softwareSmokeInputReadinessAcknowledgedForTest() || softwareSmokeAttemptArmed) return false
+        softwareSmokeAttemptArmed = NativeStimulusBridge.beginSoftwareSmoke(
+            operationGeneration,
+            SystemClock.uptimeNanos(),
+        )
+        return softwareSmokeAttemptArmed
     }
 
     fun acknowledgeSoftwareSmokeForTest(): Boolean =
@@ -534,6 +582,9 @@ class MainActivity : GameActivity() {
     }
 
     fun softwareSmokeSnapshotForTest(): NativeAttemptSnapshot {
+        if (softwareSmokeInputReadinessAcknowledgedForTest() && !softwareSmokeAttemptArmed) {
+            armSoftwareSmokeAfterReadinessForTest()
+        }
         val snapshot = NativeStimulusBridge.attemptSnapshot()
         if (!nativeInputDrainRequested &&
             snapshot.available && snapshot.readyForInputDrain
@@ -550,6 +601,7 @@ class MainActivity : GameActivity() {
     fun softwareSmokeDiagnosticsForTest(): String =
         listOf(
             restoredNativeDiagnostics,
+            restoredNativeAttemptSummary,
             displayModeDiagnostic(),
             NativeStimulusBridge.attemptDiagnostics(),
         ).filter { it.isNotBlank() }.joinToString("\n")

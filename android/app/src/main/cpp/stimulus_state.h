@@ -3,7 +3,9 @@
 #include <cstdint>
 #include <cstddef>
 #include <deque>
+#include <functional>
 #include <mutex>
+#include <sstream>
 #include <string>
 
 namespace screen_latency {
@@ -62,6 +64,8 @@ struct AttemptSnapshot {
     std::uint64_t droppedDiagnosticEvents;
 };
 
+// GameActivity supplies eventTime in CLOCK_MONOTONIC nanoseconds. Keep that
+// timestamp in its native unit for evidence; validate it against the same clock.
 bool gameActivityEventTimeToUptimeNanos(std::int64_t eventTimeNs,
                                        std::int64_t currentUptimeNs,
                                        std::int64_t* eventTimeUptimeNs);
@@ -73,12 +77,19 @@ class StimulusState {
     static constexpr int kJoystickSource = 0x01000010;
     static constexpr std::size_t kDiagnosticEventCapacity = 256;
     static constexpr std::size_t kCriticalDiagnosticEventCapacity = 16;
+    static constexpr std::size_t kRetainedAttemptSummaryCapacity = 4;
+    static constexpr std::size_t kAttemptConfigurationLimit = 1024;
     static constexpr std::int64_t kReconciliationWindowMs = 500;
 
-    bool arm(std::uint64_t generation, std::int64_t armedAtUptimeMs, bool fifoReady,
+    bool arm(std::uint64_t generation, std::int64_t armedAtUptimeNs, bool fifoReady,
              bool blackBaselinePresented,
              std::uint64_t fixtureLifecycleGeneration = 0,
-             std::uint64_t usbSessionGeneration = 0);
+             std::uint64_t usbSessionGeneration = 0,
+             const std::string& presentationConfiguration = {});
+    bool requestInputReadinessDrain(std::uint64_t generation);
+    std::uint64_t pendingInputReadinessGeneration() const;
+    bool acknowledgeInputReadinessAfterDrain(std::uint64_t generation);
+    bool inputReadinessAcknowledged(std::uint64_t generation) const;
     void acceptInput(const NativeKeyEvent& event);
     void acceptInput(const NativeKeyEvent& event, std::int64_t receivedAtUptimeNs);
     bool acknowledge(std::uint64_t generation, std::uint64_t sequence);
@@ -97,6 +108,7 @@ class StimulusState {
     AttemptSnapshot snapshot() const;
     std::size_t diagnosticEventCount() const;
     std::string diagnostics() const;
+    std::string criticalSummary() const;
     bool blackBaselinePresented() const;
 
   private:
@@ -123,6 +135,27 @@ class StimulusState {
         PresentOutcome presentation;
     };
 
+    struct AttemptSummary {
+        std::uint64_t generation = 0;
+        std::uint64_t fixtureLifecycleGeneration = 0;
+        std::uint64_t usbSessionGeneration = 0;
+        std::uint64_t acknowledgedSequence = 0;
+        AttemptPhase phase = AttemptPhase::Idle;
+        AttemptFailure failure = AttemptFailure::None;
+        bool terminal = false;
+        bool hasAcceptedDown = false;
+        bool hasAcceptedUp = false;
+        bool hasRejectedInput = false;
+        bool hasWhiteTransitionFrame = false;
+        bool hasBlackTransitionFrame = false;
+        DiagnosticRecord acceptedDown{};
+        DiagnosticRecord acceptedUp{};
+        DiagnosticRecord rejectedInput{};
+        DiagnosticRecord whiteTransitionFrame{};
+        DiagnosticRecord blackTransitionFrame{};
+        std::string presentationConfiguration;
+    };
+
     bool isAttemptOpenLocked() const;
     bool readyForInputDrainLocked() const;
     void invalidateLocked(AttemptFailure failure);
@@ -133,6 +166,10 @@ class StimulusState {
     void appendFrameDiagnosticLocked(const FrameSample& sample,
                                      std::int64_t submissionCallUptimeNs,
                                      bool submitted, PresentOutcome presentation);
+    void retainCurrentSummaryLocked();
+    void updateSummaryTerminalLocked();
+    static void appendSummaryLocked(std::ostringstream& output,
+                                    const AttemptSummary& summary);
 
     mutable std::mutex mutex_;
     AttemptPhase phase_ = AttemptPhase::Idle;
@@ -141,7 +178,11 @@ class StimulusState {
     std::uint64_t fixtureLifecycleGeneration_ = 0;
     std::uint64_t usbSessionGeneration_ = 0;
     std::uint64_t lastGeneration_ = 0;
+    std::uint64_t lastReadinessGeneration_ = 0;
+    std::uint64_t pendingInputReadinessGeneration_ = 0;
+    std::uint64_t acknowledgedReadinessGeneration_ = 0;
     std::uint64_t acknowledgedSequence_ = 0;
+    std::int64_t armedAtUptimeNs_ = 0;
     std::int64_t armedAtUptimeMs_ = 0;
     std::int64_t downAtUptimeNs_ = 0;
     std::int64_t reconciliationDeadlineUptimeMs_ = 0;
@@ -157,11 +198,19 @@ class StimulusState {
     std::uint64_t frameNumber_ = 0;
     std::uint64_t successfulFrames_ = 0;
     std::uint64_t droppedDiagnosticEvents_ = 0;
+    std::uint64_t droppedAttemptSummaries_ = 0;
     // Frame history may be truncated by load; compact input evidence is retained
     // separately so continuous rendering cannot evict press/release records.
     std::deque<DiagnosticRecord> criticalDiagnosticEvents_;
     std::deque<DiagnosticRecord> frameDiagnosticEvents_;
+    std::deque<AttemptSummary> retainedAttemptSummaries_;
+    AttemptSummary currentAttemptSummary_;
 };
+
+// Run the native input-queue drain before making readiness visible to Kotlin.
+bool drainInputBeforeReadinessAcknowledgement(StimulusState& state,
+                                             std::uint64_t generation,
+                                             const std::function<void()>& drain);
 
 class PresentationBackend {
   public:

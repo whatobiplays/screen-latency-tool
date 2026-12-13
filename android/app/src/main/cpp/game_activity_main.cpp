@@ -66,6 +66,15 @@ void NativeRuntime::run() {
         }
         if (app_->destroyRequested != 0) break;
         processInputBuffer();
+        const std::uint64_t readinessGeneration =
+            stimulusState_.pendingInputReadinessGeneration();
+        if (readinessGeneration != 0) {
+            if (drainInputBeforeReadinessAcknowledgement(
+                    stimulusState_, readinessGeneration,
+                    [this]() { processInputBuffer(); })) {
+                notifyInputReadinessAcknowledged(readinessGeneration);
+            }
+        }
         const std::uint64_t drainGeneration =
             inputDrainGeneration_.exchange(0, std::memory_order_acq_rel);
         if (drainGeneration != 0) {
@@ -82,7 +91,7 @@ void NativeRuntime::run() {
     renderer_.shutdown();
 }
 
-bool NativeRuntime::armAttempt(std::uint64_t generation, std::int64_t armedAtUptimeMs,
+bool NativeRuntime::armAttempt(std::uint64_t generation, std::int64_t armedAtUptimeNs,
                                std::uint64_t fixtureLifecycleGeneration,
                                std::uint64_t usbSessionGeneration) {
     if (!renderer_.readyForArm() || !renderer_.fifoReady() ||
@@ -91,9 +100,13 @@ bool NativeRuntime::armAttempt(std::uint64_t generation, std::int64_t armedAtUpt
     }
     if (!softwareSmokeMode_.load(std::memory_order_acquire) &&
         (fixtureLifecycleGeneration == 0 || usbSessionGeneration == 0)) return false;
-    return stimulusState_.arm(generation, armedAtUptimeMs, renderer_.fifoReady(),
+    std::string presentationConfiguration = renderer_.configurationDiagnostics();
+    presentationConfiguration += "\nmaintenance=";
+    presentationConfiguration += renderer_.maintenanceVariant();
+    return stimulusState_.arm(generation, armedAtUptimeNs, renderer_.fifoReady(),
                               stimulusState_.blackBaselinePresented(),
-                              fixtureLifecycleGeneration, usbSessionGeneration);
+                              fixtureLifecycleGeneration, usbSessionGeneration,
+                              presentationConfiguration);
 }
 
 bool NativeRuntime::acknowledgeSequence(std::uint64_t generation, std::uint64_t sequence) {
@@ -103,6 +116,21 @@ bool NativeRuntime::acknowledgeSequence(std::uint64_t generation, std::uint64_t 
 bool NativeRuntime::finishUsbAttempt(std::uint64_t generation, bool succeeded,
                                      std::int64_t finishedAtUptimeMs) {
     return stimulusState_.finishUsb(generation, succeeded, finishedAtUptimeMs);
+}
+
+bool NativeRuntime::requestInputReadiness(std::uint64_t generation) {
+    if (app_ == nullptr || app_->looper == nullptr || app_->destroyRequested != 0 ||
+        !renderer_.readyForArm() || !renderer_.fifoReady() ||
+        !stimulusState_.blackBaselinePresented()) {
+        return false;
+    }
+    if (!stimulusState_.requestInputReadinessDrain(generation)) return false;
+    ALooper_wake(app_->looper);
+    return true;
+}
+
+bool NativeRuntime::inputReadinessAcknowledged(std::uint64_t generation) const {
+    return stimulusState_.inputReadinessAcknowledged(generation);
 }
 
 bool NativeRuntime::requestInputDrain(std::uint64_t generation) {
@@ -136,6 +164,10 @@ std::string NativeRuntime::attemptDiagnostics() const {
     return output;
 }
 
+std::string NativeRuntime::attemptSummary() const {
+    return stimulusState_.criticalSummary();
+}
+
 void NativeRuntime::setSoftwareSmokeMode(bool enabled) {
 #if defined(SCREEN_LATENCY_TEST_SMOKE)
     softwareSmokeMode_.store(enabled, std::memory_order_release);
@@ -145,16 +177,16 @@ void NativeRuntime::setSoftwareSmokeMode(bool enabled) {
 }
 
 bool NativeRuntime::beginSoftwareSmoke(std::uint64_t generation,
-                                       std::int64_t armedAtUptimeMs) {
+                                       std::int64_t armedAtUptimeNs) {
 #if defined(SCREEN_LATENCY_TEST_SMOKE)
     if (!softwareSmokeMode_.load(std::memory_order_acquire) ||
-        !armAttempt(generation, armedAtUptimeMs)) {
+        !armAttempt(generation, armedAtUptimeNs)) {
         return false;
     }
     return true;
 #else
     (void)generation;
-    (void)armedAtUptimeMs;
+    (void)armedAtUptimeNs;
     return false;
 #endif
 }
@@ -352,6 +384,49 @@ bool NativeRuntime::associateWithFixture(const GameActivityKeyEvent& event) {
     }
     if (attachedHere) vm->DetachCurrentThread();
     return matched;
+}
+
+void NativeRuntime::notifyInputReadinessAcknowledged(std::uint64_t generation) {
+    if (generation == 0 || app_ == nullptr || app_->activity == nullptr ||
+        app_->activity->javaGameActivity == nullptr) {
+        return;
+    }
+    JavaVM* vm = app_->activity->vm;
+    if (vm == nullptr) return;
+    JNIEnv* env = nullptr;
+    bool attachedHere = false;
+    const jint environmentStatus = vm->GetEnv(reinterpret_cast<void**>(&env), JNI_VERSION_1_6);
+    if (environmentStatus == JNI_EDETACHED) {
+        if (vm->AttachCurrentThread(&env, nullptr) != JNI_OK) return;
+        attachedHere = true;
+    } else if (environmentStatus != JNI_OK || env == nullptr) {
+        return;
+    }
+
+    jobject activity = env->NewLocalRef(app_->activity->javaGameActivity);
+    if (activity != nullptr) {
+        jclass activityClass = env->GetObjectClass(activity);
+        if (activityClass != nullptr) {
+            if (inputReadinessAcknowledgedMethod_ == nullptr) {
+                inputReadinessAcknowledgedMethod_ = env->GetMethodID(
+                    activityClass, "onNativeInputReadinessAcknowledged", "(J)V");
+            }
+            if (inputReadinessAcknowledgedMethod_ != nullptr) {
+                env->CallVoidMethod(activity, inputReadinessAcknowledgedMethod_,
+                                    static_cast<jlong>(generation));
+                if (env->ExceptionCheck()) env->ExceptionClear();
+            } else if (env->ExceptionCheck()) {
+                env->ExceptionClear();
+            }
+            env->DeleteLocalRef(activityClass);
+        } else if (env->ExceptionCheck()) {
+            env->ExceptionClear();
+        }
+        env->DeleteLocalRef(activity);
+    } else if (env->ExceptionCheck()) {
+        env->ExceptionClear();
+    }
+    if (attachedHere) vm->DetachCurrentThread();
 }
 
 void NativeRuntime::drawScheduledFrame() {

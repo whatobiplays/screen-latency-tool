@@ -68,6 +68,14 @@ class GameActivityVulkanSmokeTest {
             scenario.onActivity { activity ->
                 assertTrue("Native software attempt could not be armed", activity.beginSoftwareSmokeForTest())
             }
+            assertTrue(
+                "Native looper did not acknowledge the pre-attempt input drain",
+                waitForSmokeInputReadiness(scenario),
+            )
+            scenario.onActivity { activity ->
+                assertTrue("Native software attempt could not arm after the drain acknowledgement",
+                    activity.armSoftwareSmokeAfterReadinessForTest())
+            }
 
             SystemClock.sleep(2)
             assertTrue("Android gamepad down event was rejected", injectGamepadPress(automation))
@@ -143,8 +151,65 @@ class GameActivityVulkanSmokeTest {
                 "Renderer did not restore its black FIFO baseline after sealing",
                 idleBlackBaselineRestored,
             )
+
             scenario.onActivity { activity ->
-                assertTrue("Second active software attempt could not be armed", activity.beginSoftwareSmokeForTest())
+                assertTrue("Second software attempt could not request native input readiness",
+                    activity.beginSoftwareSmokeForTest())
+            }
+            assertTrue(
+                "Native looper did not acknowledge readiness for delayed input delivery",
+                waitForSmokeInputReadiness(scenario),
+            )
+            scenario.onActivity { activity ->
+                assertTrue("Second software attempt could not arm after the drain acknowledgement",
+                    activity.armSoftwareSmokeAfterReadinessForTest())
+            }
+            var secondUsbCompletionAccepted = false
+            scenario.onActivity { activity ->
+                secondUsbCompletionAccepted = activity.finishSoftwareSmokeForTest()
+            }
+            assertTrue("Native state rejected USB success before delayed input delivery",
+                secondUsbCompletionAccepted)
+            var secondAcknowledgementAccepted = false
+            scenario.onActivity { activity ->
+                secondAcknowledgementAccepted = activity.acknowledgeSoftwareSmokeForTest()
+            }
+            assertTrue("Native state rejected delayed sequence acknowledgement",
+                secondAcknowledgementAccepted)
+            val reconcilingBeforeInput = snapshot(scenario)
+            assertTrue(
+                "USB success and sequence acknowledgement did not enter reconciliation before input delivery: " +
+                    "snapshot=$reconcilingBeforeInput",
+                reconcilingBeforeInput.available &&
+                    reconcilingBeforeInput.phase == PHASE_RECONCILING &&
+                    reconcilingBeforeInput.acknowledgedSequence > 0L &&
+                    !reconcilingBeforeInput.downSeen && !reconcilingBeforeInput.upSeen,
+            )
+            assertTrue("Delayed GameActivity button pair was rejected",
+                injectGamepadPress(automation))
+            val delayedInputSealed = waitUntil(scenario) { current ->
+                current.available && current.phase == PHASE_SEALED &&
+                    current.downSeen && current.upSeen && current.whitePresented &&
+                    current.blackPresentedAfterWhite
+            }
+            if (!delayedInputSealed) {
+                var failureEvidence = ""
+                scenario.onActivity { activity ->
+                    failureEvidence = "snapshot=${activity.softwareSmokeSnapshotForTest()}\n" +
+                        activity.softwareSmokeDiagnosticsForTest()
+                }
+                assertTrue("USB success was not reconciled with delayed GameActivity input: $failureEvidence",
+                    delayedInputSealed)
+            }
+
+            scenario.onActivity { activity ->
+                assertTrue("Third software attempt could not be armed", activity.beginSoftwareSmokeForTest())
+            }
+            assertTrue("Native looper did not acknowledge readiness for the active recreation case",
+                waitForSmokeInputReadiness(scenario))
+            scenario.onActivity { activity ->
+                assertTrue("Third software attempt did not arm after input drain",
+                    activity.armSoftwareSmokeAfterReadinessForTest())
             }
             scenario.recreate()
             assertTrue(
@@ -154,6 +219,14 @@ class GameActivityVulkanSmokeTest {
             var recreationEvidence = ""
             scenario.onActivity { activity -> recreationEvidence = activity.softwareSmokeDiagnosticsForTest() }
             assertTrue("Recreated Activity did not retain the invalidated attempt", recreationEvidence.contains("phase=invalid"))
+            assertTrue("Recreation truncated the previous accepted input summary",
+                recreationEvidence.contains("summary_input_down event_uptime_ns="))
+            assertTrue("Recreation truncated the white transition-frame summary",
+                recreationEvidence.contains("summary_white_transition_frame number="))
+            assertTrue("Recreation truncated the later black transition-frame summary",
+                recreationEvidence.contains("summary_black_transition_frame number="))
+            assertTrue("Recreation did not retain presentation configuration",
+                recreationEvidence.contains("present_mode=VK_PRESENT_MODE_FIFO_KHR"))
         } finally {
             scenario.close()
         }
@@ -239,6 +312,19 @@ class GameActivityVulkanSmokeTest {
         return false
     }
 
+    private fun waitForSmokeInputReadiness(scenario: ActivityScenario<MainActivity>): Boolean {
+        val deadline = SystemClock.uptimeMillis() + WAIT_TIMEOUT_MS
+        while (SystemClock.uptimeMillis() < deadline) {
+            var ready = false
+            scenario.onActivity { activity ->
+                ready = activity.softwareSmokeInputReadinessAcknowledgedForTest()
+            }
+            if (ready) return true
+            Thread.sleep(POLL_INTERVAL_MS)
+        }
+        return false
+    }
+
     private fun waitForDiagnostic(
         scenario: ActivityScenario<MainActivity>,
         expected: String,
@@ -260,6 +346,7 @@ class GameActivityVulkanSmokeTest {
     }
 
     companion object {
+        private const val PHASE_RECONCILING = 3
         private const val PHASE_SEALED = 4
         private const val WAIT_TIMEOUT_MS = 10_000L
         private const val POLL_INTERVAL_MS = 25L

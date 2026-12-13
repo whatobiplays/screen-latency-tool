@@ -11,8 +11,12 @@ from __future__ import annotations
 
 import os
 import re
+import selectors
+import shutil
 import subprocess
 import sys
+import tempfile
+import time
 from pathlib import Path
 
 
@@ -26,6 +30,11 @@ MAX_LOGCAT_BYTES = 2 * 1024 * 1024
 MAX_PROCESS_LOG_BYTES = 512 * 1024
 MAX_STARTUP_LOG_BYTES = 4 * 1024 * 1024
 TEXT_SUFFIXES = {".txt", ".log", ".xml", ".html", ".css", ".js", ".svg"}
+
+
+class CollectionFailure(RuntimeError):
+    """Raised when the diagnostic artifact cannot be completed safely."""
+
 
 def masked(value: str) -> str:
     return "[REDACTED]" if len(value) >= len("[REDACTED]") else "*" * len(value)
@@ -76,6 +85,62 @@ def bounded_bytes(contents: bytes, maximum: int, label: str) -> bytes:
     return contents[:first] + marker + contents[-last:]
 
 
+class BoundedOutputCapture:
+    """Retain both ends of a process stream without buffering it in full."""
+
+    def __init__(self, maximum: int, label: str) -> None:
+        if maximum <= 0:
+            raise ValueError("maximum output size must be positive")
+        self.maximum = maximum
+        self.label = label
+        maximum_marker = self._marker(2**63 - 1)
+        payload = maximum - len(maximum_marker)
+        if payload <= 0:
+            self._prefix_limit = maximum
+            self._suffix_limit = 0
+        else:
+            self._prefix_limit = max(1, payload // 2)
+            self._suffix_limit = payload - self._prefix_limit
+        self.total_bytes = 0
+        self._buffer = bytearray()
+        self._prefix: bytearray | None = None
+        self._suffix = bytearray()
+
+    @property
+    def retained_bytes(self) -> int:
+        if self._prefix is None:
+            return len(self._buffer)
+        return len(self._prefix) + len(self._suffix)
+
+    def append(self, chunk: bytes) -> None:
+        if not chunk:
+            return
+        self.total_bytes += len(chunk)
+        if self._prefix is None:
+            self._buffer.extend(chunk)
+            if len(self._buffer) > self.maximum:
+                self._prefix = bytearray(self._buffer[: self._prefix_limit])
+                if self._suffix_limit:
+                    self._suffix = bytearray(self._buffer[-self._suffix_limit :])
+                self._buffer.clear()
+            return
+
+        if self._suffix_limit:
+            self._suffix.extend(chunk)
+            del self._suffix[: max(0, len(self._suffix) - self._suffix_limit)]
+
+    def finish(self) -> bytes:
+        if self._prefix is None:
+            return bytes(self._buffer)
+        marker = self._marker(self.total_bytes)
+        if self.maximum <= len(marker):
+            return bytes(self._prefix[: self.maximum])
+        return bytes(self._prefix) + marker + bytes(self._suffix)
+
+    def _marker(self, original_bytes: int) -> bytes:
+        return f"\n[{self.label} bounded; original bytes={original_bytes}]\n".encode()
+
+
 def read_bounded_file(path: Path, maximum: int, label: str) -> bytes:
     size = path.stat().st_size
     if size <= maximum:
@@ -103,8 +168,8 @@ def copy_selected_tree(
     file_limit: int,
 ) -> list[str]:
     """Copy selected regular files under explicit per-tree and per-file caps."""
-    if not source.is_dir():
-        return [f"{category}=missing", f"{category}_files=0", f"{category}_bytes=0"]
+    if source.is_symlink() or not source.is_dir():
+        raise CollectionFailure(f"{category} source is unavailable")
 
     if category == "connected_test_results":
         selected = lambda path: path.suffix.lower() == ".xml" or (
@@ -119,6 +184,9 @@ def copy_selected_tree(
         (path for path in source.rglob("*") if path.is_file() and not path.is_symlink() and selected(path)),
         key=priority,
     )
+    if not paths:
+        raise CollectionFailure(f"{category} contains no selected files")
+
     destination.mkdir(parents=True, exist_ok=True)
     copied_bytes = 0
     copied_files = 0
@@ -128,31 +196,51 @@ def copy_selected_tree(
             omitted_files += 1
             continue
 
-        size = path.stat().st_size
         budget = total_limit - copied_bytes
-        target = destination / path.relative_to(source)
-        target.parent.mkdir(parents=True, exist_ok=True)
+        file_limit_bytes = min(total_limit, budget)
         if path.name.startswith("logcat-"):
-            copied = read_bounded_file(path, min(MAX_LOGCAT_BYTES, budget), "logcat")
-        elif size <= min(MAX_RESULTS_BYTES, budget):
-            with path.open("rb") as source_file:
-                copied = source_file.read(budget + 1)
-            if len(copied) > budget:
-                omitted_files += 1
-                continue
-        else:
+            file_limit_bytes = min(MAX_LOGCAT_BYTES, budget)
+        if file_limit_bytes <= 0:
+            if path.suffix.lower() in {".xml", ".html"}:
+                raise CollectionFailure(f"{category} did not retain a complete {path.suffix.lower()} file")
             omitted_files += 1
             continue
-
+        target = destination / path.relative_to(source)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        if path.suffix.lower() in {".xml", ".html"}:
+            with path.open("rb") as source_file:
+                copied = source_file.read(file_limit_bytes + 1)
+            if len(copied) > file_limit_bytes:
+                raise CollectionFailure(f"{category} {path.suffix.lower()} exceeds its retention limit")
+        else:
+            copied = read_bounded_file(
+                path,
+                file_limit_bytes,
+                "logcat" if path.name.startswith("logcat-") else category,
+            )
         if len(copied) > budget:
+            if path.suffix.lower() in {".xml", ".html"}:
+                raise CollectionFailure(f"{category} did not retain a complete {path.suffix.lower()} file")
             omitted_files += 1
             continue
         target.write_bytes(copied)
         copied_bytes += len(copied)
         copied_files += 1
 
+    if copied_files == 0:
+        raise CollectionFailure(f"{category} did not fit within its retention limits")
+    retained_suffixes = {
+        path.suffix.lower()
+        for path in destination.rglob("*")
+        if path.is_file() and not path.is_symlink()
+    }
+    if category == "connected_test_results" and ".xml" not in retained_suffixes:
+        raise CollectionFailure("connected Android test XML was not retained")
+    if category == "connected_test_report" and ".html" not in retained_suffixes:
+        raise CollectionFailure("connected Android HTML report was not retained")
+
     return [
-        f"{category}={('present' if copied_files else 'no_selected_files')}",
+        f"{category}=present",
         f"{category}_files={copied_files}",
         f"{category}_bytes={copied_bytes}",
         f"{category}_omitted_files={omitted_files}",
@@ -161,23 +249,59 @@ def copy_selected_tree(
 
 def run_adb(serial: str, arguments: list[str], *, timeout: int, maximum: int) -> tuple[bytes, str]:
     """Run a bounded-time command against the one selected emulator serial."""
+    command = ["adb", "-s", serial, *arguments]
     try:
-        result = subprocess.run(
-            ["adb", "-s", serial, *arguments],
-            check=False,
+        process = subprocess.Popen(
+            command,
+            stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
-            timeout=timeout,
         )
+    except OSError as error:
+        raise CollectionFailure("an emulator diagnostic command could not start") from error
+
+    if process.stdout is None:
+        process.kill()
+        process.wait(timeout=5)
+        raise CollectionFailure("an emulator diagnostic command has no output stream")
+
+    capture = BoundedOutputCapture(maximum, "ADB output")
+    selector = selectors.DefaultSelector()
+    read_size = min(64 * 1024, maximum + 1)
+    deadline = time.monotonic() + timeout
+    try:
+        selector.register(process.stdout, selectors.EVENT_READ)
+        while selector.get_map():
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise subprocess.TimeoutExpired(command, timeout)
+            for key, _ in selector.select(remaining):
+                chunk = os.read(key.fileobj.fileno(), read_size)
+                if chunk:
+                    capture.append(chunk)
+                else:
+                    selector.unregister(key.fileobj)
+                    key.fileobj.close()
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise subprocess.TimeoutExpired(command, timeout)
+        return_code = process.wait(timeout=remaining)
     except subprocess.TimeoutExpired as error:
-        output = error.stdout or b""
-        if isinstance(output, str):
-            output = output.encode()
-        return bounded_bytes(output, maximum, "ADB output"), "timeout"
-    except OSError:
-        return b"", "unavailable"
-    output = result.stdout or b""
-    return bounded_bytes(output, maximum, "ADB output"), f"exit_{result.returncode}"
+        if process.poll() is None:
+            process.kill()
+            process.wait(timeout=5)
+        raise CollectionFailure("an emulator diagnostic command timed out") from error
+    finally:
+        selector.close()
+        if process.poll() is None:
+            process.kill()
+            process.wait(timeout=5)
+        if not process.stdout.closed:
+            process.stdout.close()
+
+    if return_code != 0:
+        raise CollectionFailure("an emulator diagnostic command failed")
+    return capture.finish(), "exit_0"
 
 
 def append_metadata(path: Path, entries: list[str]) -> None:
@@ -190,8 +314,7 @@ def capture_runtime(serial: str, output_dir: Path, metadata: list[str]) -> None:
     avd_name = avd_output.decode("utf-8", errors="replace").splitlines()[0].strip() if avd_output else ""
     metadata.extend((f"avd_query={avd_status}", f"selected_serial={serial}"))
     if avd_name != EXPECTED_AVD:
-        metadata.append("target_emulator_runtime_state=unavailable_wrong_avd")
-        return
+        raise CollectionFailure("the selected Android device is not the API 36 smoke emulator")
 
     metadata.extend((f"avd_name={avd_name}", "requested_gpu_mode=swiftshader_indirect"))
     properties = (
@@ -207,10 +330,16 @@ def capture_runtime(serial: str, output_dir: Path, metadata: list[str]) -> None:
         "ro.hardware.gralloc",
         "debug.hwui.renderer",
     )
+    property_values: dict[str, str] = {}
     for name in properties:
         value, status = run_adb(serial, ["shell", "getprop", name], timeout=5, maximum=256)
         value_text = value.decode("utf-8", errors="replace").replace("\r", "").strip()
+        property_values[name] = value_text
         metadata.append(f"{name}={value_text} ({status})")
+    if property_values["ro.build.version.sdk"] != "36":
+        raise CollectionFailure("the selected emulator did not report API level 36")
+    if not property_values["ro.product.cpu.abi"]:
+        raise CollectionFailure("the selected emulator did not report its primary ABI")
 
     display = bytearray()
     for command in (("shell", "wm", "size"), ("shell", "wm", "density")):
@@ -255,6 +384,16 @@ def capture_runtime(serial: str, output_dir: Path, metadata: list[str]) -> None:
             bounded_bytes(f"command={log_status}\n".encode() + log, MAX_PROCESS_LOG_BYTES, "process logcat")
         )
 
+    instrumentation_logcat, logcat_status = run_adb(
+        serial,
+        ["logcat", "-d", "-v", "threadtime", "-t", "4000"],
+        timeout=15,
+        maximum=MAX_LOGCAT_BYTES,
+    )
+    (output_dir / "instrumentation-logcat.txt").write_bytes(
+        f"selected_serial={serial}\ncommand={logcat_status}\n".encode() + instrumentation_logcat
+    )
+
 
 def scrub_retained_text(root: Path) -> None:
     for path in root.rglob("*"):
@@ -266,48 +405,90 @@ def scrub_retained_text(root: Path) -> None:
         path.write_text(text, encoding="utf-8", errors="surrogateescape")
 
 
-def main() -> int:
-    runner_temp = Path(os.environ.get("RUNNER_TEMP", "/tmp"))
+def verify_sanitized_text(root: Path) -> None:
+    """Fail if another scrub pass would still change a retained text file."""
+    for path in root.rglob("*"):
+        if not path.is_file() or path.suffix.lower() not in TEXT_SUFFIXES:
+            continue
+        text = path.read_bytes().decode("utf-8", errors="surrogateescape")
+        sanitized = text
+        for pattern, replacement in SECRET_PATTERNS:
+            sanitized = pattern.sub(replacement, sanitized)
+        if sanitized != text:
+            raise CollectionFailure("credential sanitization left a matching value")
+
+
+def collect_diagnostics(runner_temp: Path, serial: str) -> Path:
+    """Build a sanitized artifact in staging, then publish it with one rename."""
+    if runner_temp.is_symlink() or not runner_temp.is_dir():
+        raise CollectionFailure("runner temporary directory is unavailable")
+    if not re.fullmatch(r"emulator-[0-9]+", serial):
+        raise CollectionFailure("the selected emulator serial is invalid")
+
     output_dir = runner_temp / "screen-latency-tool-diagnostics"
-    (output_dir / "process-logcat").mkdir(parents=True, exist_ok=True)
-    metadata_path = output_dir / "runtime-metadata.txt"
-    metadata = [f"expected_avd={EXPECTED_AVD}", "requested_gpu_mode=swiftshader_indirect"]
+    if output_dir.exists() or output_dir.is_symlink():
+        raise CollectionFailure("diagnostic output path already exists")
+    staging_dir = Path(tempfile.mkdtemp(prefix=".screen-latency-tool-diagnostics-", dir=runner_temp))
+    published = False
+    try:
+        (staging_dir / "process-logcat").mkdir()
+        metadata_path = staging_dir / "runtime-metadata.txt"
+        metadata = [f"expected_avd={EXPECTED_AVD}", "requested_gpu_mode=swiftshader_indirect"]
 
-    metadata.extend(
-        copy_selected_tree(
-            RESULTS_SOURCE,
-            output_dir / "connected-test-results",
-            category="connected_test_results",
-            total_limit=MAX_RESULTS_BYTES,
-            file_limit=16,
+        metadata.extend(
+            copy_selected_tree(
+                RESULTS_SOURCE,
+                staging_dir / "connected-test-results",
+                category="connected_test_results",
+                total_limit=MAX_RESULTS_BYTES,
+                file_limit=16,
+            )
         )
-    )
-    metadata.extend(
-        copy_selected_tree(
-            REPORT_SOURCE,
-            output_dir / "connected-test-report",
-            category="connected_test_report",
-            total_limit=MAX_REPORT_BYTES,
-            file_limit=64,
+        metadata.extend(
+            copy_selected_tree(
+                REPORT_SOURCE,
+                staging_dir / "connected-test-report",
+                category="connected_test_report",
+                total_limit=MAX_REPORT_BYTES,
+                file_limit=64,
+            )
         )
-    )
-
-    startup_log = runner_temp / "screen-latency-tool-emulator.log"
-    if startup_log.is_file():
+        startup_log = runner_temp / "screen-latency-tool-emulator.log"
+        if startup_log.is_symlink() or not startup_log.is_file():
+            raise CollectionFailure("emulator startup log is unavailable")
         startup = read_bounded_file(startup_log, MAX_STARTUP_LOG_BYTES, "emulator startup log")
-        (output_dir / "emulator-startup.log").write_bytes(startup)
+        (staging_dir / "emulator-startup.log").write_bytes(startup)
         metadata.append(f"emulator_startup_log_bytes={len(startup)}")
-    else:
-        metadata.append("emulator_startup_log=missing")
 
-    serial = os.environ.get("ANDROID_SERIAL", "")
-    if re.fullmatch(r"emulator-[0-9]+", serial):
-        capture_runtime(serial, output_dir, metadata)
-    else:
-        metadata.append("target_emulator_runtime_state=unavailable_no_selected_serial")
-    append_metadata(metadata_path, metadata)
-    scrub_retained_text(output_dir)
-    return 0
+        capture_runtime(serial, staging_dir, metadata)
+        metadata.append("collection_status=complete")
+        metadata.append("credential_sanitization_status=complete")
+        append_metadata(metadata_path, metadata)
+        scrub_retained_text(staging_dir)
+        verify_sanitized_text(staging_dir)
+        os.rename(staging_dir, output_dir)
+        published = True
+        return output_dir
+    finally:
+        if not published:
+            shutil.rmtree(staging_dir, ignore_errors=True)
+
+
+def main() -> int:
+    try:
+        runner_temp = Path(os.environ.get("RUNNER_TEMP", "/tmp"))
+        serial = os.environ.get("ANDROID_SERIAL", "")
+        output_dir = collect_diagnostics(runner_temp, serial)
+        github_output = os.environ.get("GITHUB_OUTPUT", "")
+        if not github_output:
+            raise CollectionFailure("GitHub step output path is unavailable")
+        with Path(github_output).open("a", encoding="utf-8") as output:
+            output.write(f"diagnostics-ready=true\n")
+        print(f"Sanitized Android smoke diagnostics published: {output_dir}")
+        return 0
+    except Exception as error:
+        print(f"Android smoke diagnostic collection failed: {type(error).__name__}", file=sys.stderr)
+        return 1
 
 
 if __name__ == "__main__":

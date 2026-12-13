@@ -347,15 +347,39 @@ class AndroidUsbVendorProbe(
                                 }
                                 gamepadEventMatcher.arm(SystemClock.uptimeMillis())
                                 activeGamepadSequence = null
-                                if (!armNativeAttempt(preflight)) {
-                                    gamepadEventMatcher.reset()
-                                    throw IllegalStateException("Native renderer was not ready before the first pulse OUT")
+                            }
+                            // Native key delivery calls back into this probe to verify device identity.
+                            check(!Thread.holdsLock(stateLock))
+                            if (!armNativeAttempt(preflight)) {
+                                synchronized(stateLock) {
+                                    if (activeSession === session && nativeStimulusLease == null) {
+                                        gamepadEventMatcher.reset()
+                                        activeGamepadSequence = null
+                                    }
                                 }
-                                nativeStimulusLease = NativeStimulusLease(
-                                    attemptGeneration = attemptGeneration,
-                                    preflight = preflight,
-                                    invalidateNative = onFixtureLifecycleInvalidated,
-                                )
+                                throw IllegalStateException("Native renderer was not ready before the first pulse OUT")
+                            }
+                            val leaseCommitted = synchronized(stateLock) {
+                                if (closed || activeSession !== session ||
+                                    fixtureLifecycleGeneration != lifecycleAtStart ||
+                                    nativeStimulusLease != null
+                                ) {
+                                    gamepadEventMatcher.reset()
+                                    activeGamepadSequence = null
+                                    false
+                                } else {
+                                    nativeStimulusLease = NativeStimulusLease(
+                                        attemptGeneration = attemptGeneration,
+                                        preflight = preflight,
+                                        invalidateNative = onFixtureLifecycleInvalidated,
+                                    )
+                                    true
+                                }
+                            }
+                            if (!leaseCommitted) {
+                                check(!Thread.holdsLock(stateLock))
+                                onFixtureLifecycleInvalidated(attemptGeneration)
+                                throw IllegalStateException("USB fixture lifecycle changed while native input was armed")
                             }
                         },
                         onSequenceAccepted = { sequence ->
@@ -783,14 +807,17 @@ class AndroidUsbVendorProbe(
     }
 
     private fun invalidateNativeStimulusLifecycle() {
-        synchronized(stateLock) {
+        val invalidate = synchronized(stateLock) {
             fixtureLifecycleGeneration += 1
             val lease = nativeStimulusLease?.takeUnless { it.lifecycleInvalidated }
             if (lease != null) {
                 lease.lifecycleInvalidated = true
-                // Hold the lease lock until native generation invalidation finishes.
-                lease.invalidateNative.invoke(lease.attemptGeneration)
             }
+            lease?.let { it.attemptGeneration to it.invalidateNative }
+        }
+        if (invalidate != null) {
+            check(!Thread.holdsLock(stateLock))
+            invalidate.second.invoke(invalidate.first)
         }
     }
 

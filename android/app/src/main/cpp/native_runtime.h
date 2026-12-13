@@ -19,19 +19,22 @@ class NativeRuntime final : public std::enable_shared_from_this<NativeRuntime> {
     explicit NativeRuntime(android_app* app);
     void run();
 
-    bool armAttempt(std::uint64_t generation, std::int64_t armedAtUptimeMs,
+    bool armAttempt(std::uint64_t generation, std::int64_t armedAtUptimeNs,
                     std::uint64_t fixtureLifecycleGeneration = 0,
                     std::uint64_t usbSessionGeneration = 0);
     bool acknowledgeSequence(std::uint64_t generation, std::uint64_t sequence);
     bool finishUsbAttempt(std::uint64_t generation, bool succeeded,
                           std::int64_t finishedAtUptimeMs);
+    bool requestInputReadiness(std::uint64_t generation);
+    bool inputReadinessAcknowledged(std::uint64_t generation) const;
     bool requestInputDrain(std::uint64_t generation);
     void invalidateAttempt();
     bool invalidateAttemptForGeneration(std::uint64_t generation);
     AttemptSnapshot attemptSnapshot();
     std::string attemptDiagnostics() const;
+    std::string attemptSummary() const;
     void setSoftwareSmokeMode(bool enabled);
-    bool beginSoftwareSmoke(std::uint64_t generation, std::int64_t armedAtUptimeMs);
+    bool beginSoftwareSmoke(std::uint64_t generation, std::int64_t armedAtUptimeNs);
     bool acknowledgeSoftwareSmokeForTest();
     bool requestSurfaceRecreationForTest();
     std::uint64_t nativeInputEventCount() const;
@@ -48,6 +51,7 @@ class NativeRuntime final : public std::enable_shared_from_this<NativeRuntime> {
     void processInputBuffer();
     void processKeyEvent(const GameActivityKeyEvent& event);
     bool associateWithFixture(const GameActivityKeyEvent& event);
+    void notifyInputReadinessAcknowledged(std::uint64_t generation);
     void drawScheduledFrame();
 
     android_app* app_;
@@ -65,6 +69,7 @@ class NativeRuntime final : public std::enable_shared_from_this<NativeRuntime> {
     std::atomic<std::uint64_t> softwareSmokeUpCount_{0};
     bool foreground_ = false;
     jmethodID associateGamepadMethod_ = nullptr;
+    jmethodID inputReadinessAcknowledgedMethod_ = nullptr;
 };
 
 std::shared_ptr<NativeRuntime> activeRuntime();
