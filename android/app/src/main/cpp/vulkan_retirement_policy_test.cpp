@@ -11,6 +11,7 @@ int main() {
     using screen_latency::mayAttemptAcquiredImageRecovery;
     using screen_latency::chooseSwapchainRecreationPath;
     using screen_latency::coreDeferredRetirementProven;
+using screen_latency::isDeviceLostResult;
     using screen_latency::permitsDeviceResourceRetirement;
 
     constexpr std::int32_t kSuccess = 0;
@@ -32,6 +33,10 @@ int main() {
         permitsDeviceResourceRetirement(otherFailure)) {
         return 1;
     }
+if (!isDeviceLostResult(kDeviceLost, kDeviceLost) ||
+    isDeviceLostResult(kOtherFailure, kDeviceLost)) {
+    return 1;
+}
     if (chooseAcquiredImageRecoveryPath(true, true, false) !=
             AcquiredImageRecoveryPath::PresentBlackFallback ||
         chooseAcquiredImageRecoveryPath(true, false, true) !=

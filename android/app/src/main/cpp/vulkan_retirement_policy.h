@@ -24,6 +24,11 @@ constexpr bool permitsDeviceResourceRetirement(DeviceIdleDisposition disposition
     return disposition != DeviceIdleDisposition::UnconfirmedFailure;
 }
 
+constexpr bool isDeviceLostResult(std::int32_t result,
+                                  std::int32_t deviceLostResult) noexcept {
+    return result == deviceLostResult;
+}
+
 enum class AcquiredImageRecoveryPath {
     PresentBlackFallback,
     ReleaseWithoutPresent,

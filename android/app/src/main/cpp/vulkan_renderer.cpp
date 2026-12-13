@@ -129,6 +129,7 @@ void VulkanRenderer::drawFrame() {
     if (!activeSwapchain_) return;
 
     const PresentOutcome outcome = frameCoordinator_.draw(*this, stimulusState_);
+    if (terminalFailure_) return;
     stimulusState_.advanceTime(monotonicUptimeMillis());
     if (retirementWaitTimedOut_) {
         retirementWaitTimedOut_ = false;
@@ -1066,6 +1067,7 @@ void VulkanRenderer::recoverAcquiredImage(std::uint32_t frameSlot,
     if (path == AcquiredImageRecoveryPath::PresentBlackFallback) {
         // The render pass establishes PRESENT_SRC_KHR before this present call.
         present(frameSlot, imageIndex);
+        if (!mayAttemptAcquiredImageRecovery(terminalFailure_)) return;
         requestRecreation();
         if (!replaceSurface() && !terminalFailure_) failTerminal("black-fallback-surface-replacement-failed");
         return;
@@ -1110,8 +1112,9 @@ PresentOutcome VulkanRenderer::present(std::uint32_t frameSlot, std::uint32_t im
                 failTerminal("device-lost-creating-present-fence");
                 return PresentOutcome::Error;
             }
-            presentResultUncertain_ = true;
             const VkResult releaseResult = vkQueuePresentKHR(presentQueue_, &presentInfo);
+            // No present fence exists here, so later recreation must use the conservative path.
+            presentResultUncertain_ = true;
             if (releaseResult == VK_SUCCESS || releaseResult == VK_SUBOPTIMAL_KHR) {
                 activeSwapchain_->presentCompletionUnknown[imageIndex] = false;
                 if (activeSwapchain_->firstPresentedImage ==
@@ -1121,6 +1124,11 @@ PresentOutcome VulkanRenderer::present(std::uint32_t frameSlot, std::uint32_t im
             } else {
                 activeSwapchain_->presentCompletionUnknown[imageIndex] = true;
                 logError("vkQueuePresentKHR(release-after-fence-failure)", releaseResult);
+                if (isDeviceLostResult(static_cast<std::int32_t>(releaseResult),
+                                       static_cast<std::int32_t>(VK_ERROR_DEVICE_LOST))) {
+                    acquiredImageResourcesRetained_ = true;
+                    failTerminal("device-lost-during-fallback-present");
+                }
             }
             return PresentOutcome::Error;
         }
@@ -1152,7 +1160,8 @@ PresentOutcome VulkanRenderer::present(std::uint32_t frameSlot, std::uint32_t im
         activeSwapchain_->presentCompletionUnknown[imageIndex] = true;
     }
     presentResultUncertain_ = true;
-    if (result == VK_ERROR_DEVICE_LOST) {
+    if (isDeviceLostResult(static_cast<std::int32_t>(result),
+                           static_cast<std::int32_t>(VK_ERROR_DEVICE_LOST))) {
         acquiredImageResourcesRetained_ = true;
         failTerminal("device-lost-during-present");
     }
