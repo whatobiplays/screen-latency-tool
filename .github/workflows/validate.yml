@@ -77,17 +77,37 @@ jobs:
         env:
           ANDROID_AVD_HOME: ${{ runner.temp }}/screen-latency-tool-avd
         run: |
-          emulator -accel-check
-          emulator -avd screen-latency-api36 -no-window -no-audio -no-boot-anim \
+          emulator_path="${ANDROID_HOME}/emulator/emulator"
+          if [ ! -x "${emulator_path}" ]; then
+            echo "Android emulator binary is missing: ${emulator_path}"
+            exit 1
+          fi
+          "${emulator_path}" -accel-check
+          "${emulator_path}" -avd screen-latency-api36 -no-window -no-audio -no-boot-anim \
             -gpu swiftshader_indirect -no-snapshot -wipe-data \
             > "${RUNNER_TEMP}/screen-latency-tool-emulator.log" 2>&1 &
-          if ! timeout 300 bash -c '
+          if timeout 300 bash -c '
             set -e
             adb wait-for-device
             until [ "$(adb shell getprop sys.boot_completed 2>/dev/null | tr -d "\r")" = "1" ]; do sleep 2; done
-            adb shell wm dismiss-keyguard
           '; then
-            echo "API 36 emulator did not become ready within 300 seconds."
+            :
+          else
+            readiness_status=$?
+            if [ "${readiness_status}" -eq 124 ]; then
+              echo "API 36 emulator did not become ready within 300 seconds."
+            else
+              echo "API 36 emulator readiness command failed with exit code ${readiness_status}."
+            fi
+            tail -n 120 "${RUNNER_TEMP}/screen-latency-tool-emulator.log" || true
+            adb devices -l || true
+            exit 1
+          fi
+          if timeout 30 adb shell wm dismiss-keyguard; then
+            :
+          else
+            keyguard_status=$?
+            echo "API 36 emulator keyguard dismissal failed with exit code ${keyguard_status}."
             tail -n 120 "${RUNNER_TEMP}/screen-latency-tool-emulator.log" || true
             adb devices -l || true
             exit 1
