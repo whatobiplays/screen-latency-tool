@@ -19,16 +19,20 @@ class NativeRuntime final : public std::enable_shared_from_this<NativeRuntime> {
     explicit NativeRuntime(android_app* app);
     void run();
 
-    bool armAttempt(std::uint64_t generation, std::int64_t armedAtUptimeMs);
+    bool armAttempt(std::uint64_t generation, std::int64_t armedAtUptimeMs,
+                    std::uint64_t fixtureLifecycleGeneration = 0,
+                    std::uint64_t usbSessionGeneration = 0);
     bool acknowledgeSequence(std::uint64_t generation, std::uint64_t sequence);
     bool finishUsbAttempt(std::uint64_t generation, bool succeeded,
                           std::int64_t finishedAtUptimeMs);
     bool requestInputDrain(std::uint64_t generation);
     void invalidateAttempt();
+    bool invalidateAttemptForGeneration(std::uint64_t generation);
     AttemptSnapshot attemptSnapshot();
     std::string attemptDiagnostics() const;
     void setSoftwareSmokeMode(bool enabled);
     bool beginSoftwareSmoke(std::uint64_t generation, std::int64_t armedAtUptimeMs);
+    bool acknowledgeSoftwareSmokeForTest();
     bool requestSurfaceRecreationForTest();
     std::uint64_t nativeInputEventCount() const;
     std::uint64_t softwareSmokeDownCount() const;

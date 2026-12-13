@@ -8,7 +8,9 @@ public final class NativeStimulusBridge {
 
     private NativeStimulusBridge() {}
 
-    public static native boolean armAttempt(long generation, long armedAtUptimeMs);
+    public static native boolean armAttempt(long generation, long armedAtUptimeMs,
+                                            long fixtureLifecycleGeneration,
+                                            long usbSessionGeneration);
 
     public static native boolean acknowledgeSequence(long generation, long sequence);
 
@@ -18,6 +20,8 @@ public final class NativeStimulusBridge {
     public static native boolean requestInputDrain(long generation);
 
     public static native void invalidateAttempt();
+
+    public static native boolean invalidateAttemptForGeneration(long generation);
 
     public static NativeAttemptSnapshot attemptSnapshot() {
         return NativeAttemptSnapshot.fromNativeValues(attemptSnapshotValues());
@@ -30,6 +34,8 @@ public final class NativeStimulusBridge {
     public static native void setSoftwareSmokeMode(boolean enabled);
 
     public static native boolean beginSoftwareSmoke(long generation, long armedAtUptimeMs);
+
+    public static native boolean acknowledgeSoftwareSmokeForTest();
 
     public static native boolean requestSurfaceRecreationForTest();
 }

@@ -67,7 +67,10 @@ struct VulkanRenderer::SwapchainResources {
     std::vector<VkFramebuffer> framebuffers;
     std::vector<VkCommandBuffer> commandBuffers;
     std::vector<VkSemaphore> renderComplete;
+    std::vector<VkFence> presentComplete;
+    std::vector<bool> presentCompletionUnknown;
     std::uint64_t generation = 0;
+    std::uint32_t firstPresentedImage = std::numeric_limits<std::uint32_t>::max();
     bool commandBuffersAllocated = false;
 };
 
@@ -396,10 +399,11 @@ bool VulkanRenderer::chooseMaintenanceExtension() {
     VkPhysicalDeviceFeatures2 features{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
     features.pNext = &maintenance;
     getFeatures2(physicalDevice_, &features);
-    if (maintenance.swapchainMaintenance1 != VK_TRUE) return false;
-
+    const auto variant = selectMaintenanceVariant(
+        khrAvailable, extAvailable, maintenance.swapchainMaintenance1 == VK_TRUE);
+    if (variant == VulkanMaintenanceDiagnostics::Variant::Unavailable) return false;
     maintenancePresentFencesEnabled_ = true;
-    maintenanceUsesKhrName_ = khrAvailable;
+    maintenanceUsesKhrName_ = variant == VulkanMaintenanceDiagnostics::Variant::Khr;
     return true;
 }
 
@@ -667,6 +671,8 @@ bool VulkanRenderer::createSwapchainResources(SwapchainResources* resources) {
     resources->imageViews.resize(imageCount, VK_NULL_HANDLE);
     resources->framebuffers.resize(imageCount, VK_NULL_HANDLE);
     resources->renderComplete.resize(imageCount, VK_NULL_HANDLE);
+    resources->presentComplete.resize(imageCount, VK_NULL_HANDLE);
+    resources->presentCompletionUnknown.resize(imageCount, false);
     resources->commandBuffers.resize(imageCount, VK_NULL_HANDLE);
     for (std::uint32_t index = 0; index < imageCount; ++index) {
         VkImageViewCreateInfo viewInfo{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
@@ -775,6 +781,9 @@ void VulkanRenderer::destroySwapchainResources(SwapchainResources* resources) {
     for (VkSemaphore semaphore : resources->renderComplete) {
         if (semaphore != VK_NULL_HANDLE) vkDestroySemaphore(device_, semaphore, nullptr);
     }
+    for (VkFence fence : resources->presentComplete) {
+        if (fence != VK_NULL_HANDLE) vkDestroyFence(device_, fence, nullptr);
+    }
     if (resources->handle != VK_NULL_HANDLE) vkDestroySwapchainKHR(device_, resources->handle, nullptr);
     resources->handle = VK_NULL_HANDLE;
 }
@@ -790,15 +799,43 @@ bool VulkanRenderer::recreateSwapchain() {
         return true;
     }
 
-    // Without a presentation-engine retirement fence, replace the VkSurfaceKHR
-    // and use the explicitly limited idle teardown path below.
-    if (!maintenancePresentFencesEnabled_ || presentResultUncertain_ || retiredSwapchains_.size() >= 1) {
+    // Keep at most one retired generation. If a later recreation arrives before
+    // that generation is proven retired, use the bounded surface-replacement path.
+    const SwapchainRecreationPath recreationPath = chooseSwapchainRecreationPath(
+        maintenancePresentFencesEnabled_, presentResultUncertain_,
+        static_cast<std::uint32_t>(retiredSwapchains_.size()));
+    if (recreationPath == SwapchainRecreationPath::SurfaceReplacement) {
         return replaceSurface();
     }
 
-    if (!waitForSwapchainRetirement(activeSwapchain_->generation)) {
-        if (retirementWaitTimedOut_) return false;
-        return replaceSurface();
+    if (recreationPath == SwapchainRecreationPath::PresentFenceRetirement) {
+        if (!waitForSwapchainRetirement(activeSwapchain_->generation)) {
+            if (retirementWaitTimedOut_) {
+                retirementWaitTimedOut_ = false;
+                if (replaceSurface()) return true;
+                failTerminal("present-fence-retirement-timeout-resources-retained");
+                return false;
+            }
+            return replaceSurface();
+        }
+    } else {
+        // Core Vulkan cannot prove presentation-engine retirement directly.
+        // The one-frame policy makes graphics completion a single bounded wait;
+        // the old generation remains owned until the new FIFO generation cycles
+        // through its first presented image.
+        FrameSlot& slot = frameSlots_[frameCoordinator_.currentFrameSlot()];
+        const VkResult renderWait = vkWaitForFences(device_, 1, &slot.renderComplete,
+                                                    VK_TRUE, kFenceWaitTimeoutNs);
+        if (renderWait != VK_SUCCESS) {
+            if (renderWait == VK_TIMEOUT) retirementWaitTimedOut_ = true;
+            logError("vkWaitForFences(core-deferred-retirement)", renderWait);
+            if (retirementWaitTimedOut_) {
+                retirementWaitTimedOut_ = false;
+                if (replaceSurface()) return true;
+                failTerminal("core-retirement-timeout-resources-retained");
+            }
+            return false;
+        }
     }
 
     const VkSwapchainKHR oldHandle = activeSwapchain_->handle;
@@ -811,7 +848,13 @@ bool VulkanRenderer::recreateSwapchain() {
 
     std::unique_ptr<SwapchainResources> retired = std::move(activeSwapchain_);
     activeSwapchain_ = std::move(created);
-    destroySwapchainResources(retired.get());
+    if (maintenancePresentFencesEnabled_) {
+        destroySwapchainResources(retired.get());
+        setRetirementPath("same-surface-present-fence-retired");
+    } else {
+        retiredSwapchains_.push_back(std::move(retired));
+        setRetirementPath("same-surface-core-deferred-awaiting-fifo-reacquire");
+    }
     ready_.store(true, std::memory_order_release);
     fifoReady_.store(true, std::memory_order_release);
     return true;
@@ -847,7 +890,7 @@ bool VulkanRenderer::replaceSurface() {
 }
 
 bool VulkanRenderer::waitForFrameSlot(std::uint32_t frameSlot) {
-    if (device_ == VK_NULL_HANDLE || frameSlot >= 2) return false;
+    if (device_ == VK_NULL_HANDLE || frameSlot >= kFrameSlotCount) return false;
     FrameSlot& slot = frameSlots_[frameSlot];
     VkResult result = vkWaitForFences(device_, 1, &slot.renderComplete, VK_TRUE,
                                       kFenceWaitTimeoutNs);
@@ -856,17 +899,37 @@ bool VulkanRenderer::waitForFrameSlot(std::uint32_t frameSlot) {
         failTerminal(result == VK_TIMEOUT ? "render-fence-timeout" : "render-fence-wait-failed");
         return false;
     }
-    return waitForPresentFence(slot);
+    return true;
 }
 
 PresentOutcome VulkanRenderer::acquire(std::uint32_t frameSlot, std::uint32_t* imageIndex) {
-    if (activeSwapchain_ == nullptr || frameSlot >= 2 || imageIndex == nullptr) return PresentOutcome::Error;
+    if (activeSwapchain_ == nullptr || frameSlot >= kFrameSlotCount || imageIndex == nullptr) return PresentOutcome::Error;
     const VkResult result = vkAcquireNextImageKHR(device_, activeSwapchain_->handle,
                                                   kFenceWaitTimeoutNs,
                                                   frameSlots_[frameSlot].imageAvailable, VK_NULL_HANDLE,
                                                   imageIndex);
-    if (result == VK_SUCCESS) return PresentOutcome::Success;
-    if (result == VK_SUBOPTIMAL_KHR) return PresentOutcome::Suboptimal;
+    const bool acquired = result == VK_SUCCESS || result == VK_SUBOPTIMAL_KHR;
+    if (acquired) {
+        if (maintenancePresentFencesEnabled_ &&
+            !waitForPresentFence(*activeSwapchain_, *imageIndex)) {
+            presentResultUncertain_ = true;
+            if (!releaseAcquiredImage(frameSlot, *imageIndex)) {
+                acquiredImageResourcesRetained_ = true;
+                failTerminal("present-fence-acquire-recovery-unavailable");
+            }
+            return PresentOutcome::Error;
+        }
+        if (!retiredSwapchains_.empty() && coreDeferredRetirementProven(
+                activeSwapchain_->firstPresentedImage, *imageIndex,
+                std::numeric_limits<std::uint32_t>::max())) {
+            // FIFO ordering plus reacquisition of the first new-generation image
+            // proves the prior queued generation has drained for this renderer.
+            for (auto& retired : retiredSwapchains_) destroySwapchainResources(retired.get());
+            retiredSwapchains_.clear();
+            setRetirementPath("same-surface-core-deferred-fifo-reacquire-retired");
+        }
+        return result == VK_SUCCESS ? PresentOutcome::Success : PresentOutcome::Suboptimal;
+    }
     if (result == VK_ERROR_OUT_OF_DATE_KHR) return PresentOutcome::OutOfDate;
     if (result == VK_ERROR_SURFACE_LOST_KHR) return PresentOutcome::SurfaceLost;
     logError("vkAcquireNextImageKHR", result);
@@ -909,52 +972,12 @@ bool VulkanRenderer::record(std::uint32_t frameSlot, std::uint32_t imageIndex, S
 }
 
 void VulkanRenderer::retireAfterRecordFailure(std::uint32_t frameSlot, std::uint32_t imageIndex) {
-    if (activeSwapchain_ == nullptr || frameSlot >= 2 || imageIndex >= activeSwapchain_->images.size()) {
-        failTerminal("invalid-acquired-image-retirement-state");
-        return;
-    }
-    // Return the acquired image to presentation without recording the stimulus.
-    // The measurement attempt is already invalid; teardown then uses the bounded
-    // surface-replacement idle accommodation if presentation does not complete.
-    FrameSlot& slot = frameSlots_[frameSlot];
-    VkSubmitInfo submitInfo{VK_STRUCTURE_TYPE_SUBMIT_INFO};
-    const VkPipelineStageFlags waitStage = VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT;
-    submitInfo.waitSemaphoreCount = 1;
-    submitInfo.pWaitSemaphores = &slot.imageAvailable;
-    submitInfo.pWaitDstStageMask = &waitStage;
-    submitInfo.signalSemaphoreCount = 1;
-    submitInfo.pSignalSemaphores = &activeSwapchain_->renderComplete[imageIndex];
-    const VkResult resetResult = vkResetFences(device_, 1, &slot.renderComplete);
-    const VkResult submitResult = resetResult == VK_SUCCESS
-        ? vkQueueSubmit(graphicsQueue_, 1, &submitInfo, slot.renderComplete)
-        : resetResult;
-    if (submitResult == VK_SUCCESS) {
-        VkPresentInfoKHR presentInfo{VK_STRUCTURE_TYPE_PRESENT_INFO_KHR};
-        const VkSemaphore waitSemaphore = activeSwapchain_->renderComplete[imageIndex];
-        const VkSwapchainKHR swapchain = activeSwapchain_->handle;
-        presentInfo.waitSemaphoreCount = 1;
-        presentInfo.pWaitSemaphores = &waitSemaphore;
-        presentInfo.swapchainCount = 1;
-        presentInfo.pSwapchains = &swapchain;
-        presentInfo.pImageIndices = &imageIndex;
-        const VkResult presentResult = vkQueuePresentKHR(presentQueue_, &presentInfo);
-        if (presentResult != VK_SUCCESS && presentResult != VK_SUBOPTIMAL_KHR) {
-            presentResultUncertain_ = true;
-        }
-    } else {
-        logError("vkQueueSubmit(retire-acquired-image)", submitResult);
-        failTerminal("acquired-image-retirement-submit-failed");
-    }
-    windowRecreationPending_ = true;
-    if (terminalFailure_) {
-        teardownSurface(false);
-    } else {
-        replaceSurface();
-    }
+    recoverAcquiredImage(frameSlot, imageIndex,
+                         "record-failure-fallback-unavailable-acquired-image-retained");
 }
 
 bool VulkanRenderer::submit(std::uint32_t frameSlot, std::uint32_t imageIndex) {
-    if (activeSwapchain_ == nullptr || frameSlot >= 2 || imageIndex >= activeSwapchain_->images.size()) {
+    if (activeSwapchain_ == nullptr || frameSlot >= kFrameSlotCount || imageIndex >= activeSwapchain_->images.size()) {
         return false;
     }
     FrameSlot& slot = frameSlots_[frameSlot];
@@ -984,84 +1007,48 @@ bool VulkanRenderer::submit(std::uint32_t frameSlot, std::uint32_t imageIndex) {
 }
 
 void VulkanRenderer::retireAfterSubmitFailure(std::uint32_t frameSlot, std::uint32_t imageIndex) {
-    if (activeSwapchain_ == nullptr || frameSlot >= 2 || imageIndex >= activeSwapchain_->images.size()) {
-        failTerminal("invalid-submit-failure-retirement-state");
+    recoverAcquiredImage(frameSlot, imageIndex,
+                         "submit-failure-fallback-unavailable-acquired-image-retained");
+}
+
+void VulkanRenderer::recoverAcquiredImage(std::uint32_t frameSlot,
+                                          std::uint32_t imageIndex,
+                                          const char* terminalReason) {
+    if (activeSwapchain_ == nullptr || frameSlot >= kFrameSlotCount ||
+        imageIndex >= activeSwapchain_->images.size()) {
+        failTerminal("invalid-acquired-image-recovery-state");
         return;
     }
 
-    FrameSlot& slot = frameSlots_[frameSlot];
-    if (maintenancePresentFencesEnabled_ && !terminalFailure_) {
-        auto releaseImages = reinterpret_cast<PFN_vkReleaseSwapchainImagesEXT>(
-            vkGetDeviceProcAddr(device_, "vkReleaseSwapchainImagesKHR"));
-        if (releaseImages == nullptr) {
-            releaseImages = reinterpret_cast<PFN_vkReleaseSwapchainImagesEXT>(
-                vkGetDeviceProcAddr(device_, "vkReleaseSwapchainImagesEXT"));
-        }
-        if (releaseImages != nullptr) {
-            VkReleaseSwapchainImagesInfoEXT releaseInfo{
-                VK_STRUCTURE_TYPE_RELEASE_SWAPCHAIN_IMAGES_INFO_EXT};
-            releaseInfo.swapchain = activeSwapchain_->handle;
-            releaseInfo.imageIndexCount = 1;
-            releaseInfo.pImageIndices = &imageIndex;
-            if (releaseImages(device_, &releaseInfo) == VK_SUCCESS) {
-                // Releasing the acquired image does not consume its acquire semaphore.
-                // Consume it before any later frame can reuse this binary semaphore.
-                VkPipelineStageFlags waitStage = VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT;
-                VkSubmitInfo consumeAcquire{VK_STRUCTURE_TYPE_SUBMIT_INFO};
-                consumeAcquire.waitSemaphoreCount = 1;
-                consumeAcquire.pWaitSemaphores = &slot.imageAvailable;
-                consumeAcquire.pWaitDstStageMask = &waitStage;
-                const VkResult consumeResult = vkQueueSubmit(
-                    graphicsQueue_, 1, &consumeAcquire, slot.renderComplete);
-                if (consumeResult != VK_SUCCESS) {
-                    logError("vkQueueSubmit(consume-acquire-semaphore)", consumeResult);
-                    failTerminal("acquire-semaphore-consume-submit-failed");
-                }
-                if (terminalFailure_) teardownSurface(false);
-                else replaceSurface();
-                return;
-            }
-        }
+    const bool fallbackRecorded = record(frameSlot, imageIndex, StimulusColor::Black);
+    const bool fallbackSubmitted = fallbackRecorded && submit(frameSlot, imageIndex);
+    const AcquiredImageRecoveryPath path = chooseAcquiredImageRecoveryPath(
+        fallbackRecorded, fallbackSubmitted, maintenancePresentFencesEnabled_);
+    if (path == AcquiredImageRecoveryPath::PresentBlackFallback) {
+        // The render pass establishes PRESENT_SRC_KHR before this present call.
+        present(frameSlot, imageIndex);
+        requestRecreation();
+        if (!replaceSurface() && !terminalFailure_) failTerminal("black-fallback-surface-replacement-failed");
+        return;
+    }
+    if (path == AcquiredImageRecoveryPath::ReleaseWithoutPresent &&
+        releaseAcquiredImage(frameSlot, imageIndex)) {
+        requestRecreation();
+        if (!replaceSurface() && !terminalFailure_) failTerminal("released-image-surface-replacement-failed");
+        return;
     }
 
-    if (!terminalFailure_) {
-        VkPipelineStageFlags waitStage = VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT;
-        VkSubmitInfo releaseSubmit{VK_STRUCTURE_TYPE_SUBMIT_INFO};
-        releaseSubmit.waitSemaphoreCount = 1;
-        releaseSubmit.pWaitSemaphores = &slot.imageAvailable;
-        releaseSubmit.pWaitDstStageMask = &waitStage;
-        releaseSubmit.signalSemaphoreCount = 1;
-        releaseSubmit.pSignalSemaphores = &activeSwapchain_->renderComplete[imageIndex];
-        const VkResult resetResult = vkResetFences(device_, 1, &slot.renderComplete);
-        const VkResult submitResult = resetResult == VK_SUCCESS
-            ? vkQueueSubmit(graphicsQueue_, 1, &releaseSubmit, slot.renderComplete)
-            : resetResult;
-        if (submitResult == VK_SUCCESS) {
-            VkPresentInfoKHR releasePresent{VK_STRUCTURE_TYPE_PRESENT_INFO_KHR};
-            const VkSemaphore waitSemaphore = activeSwapchain_->renderComplete[imageIndex];
-            const VkSwapchainKHR swapchain = activeSwapchain_->handle;
-            releasePresent.waitSemaphoreCount = 1;
-            releasePresent.pWaitSemaphores = &waitSemaphore;
-            releasePresent.swapchainCount = 1;
-            releasePresent.pSwapchains = &swapchain;
-            releasePresent.pImageIndices = &imageIndex;
-            if (vkQueuePresentKHR(presentQueue_, &releasePresent) != VK_SUCCESS) {
-                presentResultUncertain_ = true;
-            }
-        } else {
-            logError("vkQueueSubmit(release-acquired-image)", submitResult);
-            failTerminal("acquired-image-release-submit-failed");
-        }
-    }
-    if (terminalFailure_) teardownSurface(false);
-    else replaceSurface();
+    // Without a successful layout transition or maintenance image release,
+    // keep the acquired image's owner objects alive instead of presenting or
+    // destroying an image whose ownership cannot be proven complete.
+    acquiredImageResourcesRetained_ = true;
+    failTerminal(terminalReason);
 }
 
 PresentOutcome VulkanRenderer::present(std::uint32_t frameSlot, std::uint32_t imageIndex) {
-    if (activeSwapchain_ == nullptr || frameSlot >= 2 || imageIndex >= activeSwapchain_->images.size()) {
+    if (activeSwapchain_ == nullptr || frameSlot >= kFrameSlotCount || imageIndex >= activeSwapchain_->images.size()) {
         return PresentOutcome::Error;
     }
-    FrameSlot& slot = frameSlots_[frameSlot];
     const VkSemaphore waitSemaphore = activeSwapchain_->renderComplete[imageIndex];
     const VkSwapchainKHR swapchain = activeSwapchain_->handle;
     VkPresentInfoKHR presentInfo{VK_STRUCTURE_TYPE_PRESENT_INFO_KHR};
@@ -1072,6 +1059,8 @@ PresentOutcome VulkanRenderer::present(std::uint32_t frameSlot, std::uint32_t im
     presentInfo.pImageIndices = &imageIndex;
 
     VkFence presentFence = VK_NULL_HANDLE;
+    VkSwapchainPresentFenceInfoEXT fenceInfoExt{
+        VK_STRUCTURE_TYPE_SWAPCHAIN_PRESENT_FENCE_INFO_EXT};
     if (maintenancePresentFencesEnabled_) {
         VkFenceCreateInfo fenceInfo{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
         VkResult createResult = vkCreateFence(device_, &fenceInfo, nullptr, &presentFence);
@@ -1079,7 +1068,14 @@ PresentOutcome VulkanRenderer::present(std::uint32_t frameSlot, std::uint32_t im
             logError("vkCreateFence(present-retirement)", createResult);
             presentResultUncertain_ = true;
             const VkResult releaseResult = vkQueuePresentKHR(presentQueue_, &presentInfo);
-            if (releaseResult != VK_SUCCESS && releaseResult != VK_SUBOPTIMAL_KHR) {
+            if (releaseResult == VK_SUCCESS || releaseResult == VK_SUBOPTIMAL_KHR) {
+                activeSwapchain_->presentCompletionUnknown[imageIndex] = false;
+                if (activeSwapchain_->firstPresentedImage ==
+                    std::numeric_limits<std::uint32_t>::max()) {
+                    activeSwapchain_->firstPresentedImage = imageIndex;
+                }
+            } else {
+                activeSwapchain_->presentCompletionUnknown[imageIndex] = true;
                 logError("vkQueuePresentKHR(release-after-fence-failure)", releaseResult);
             }
             return PresentOutcome::Error;
@@ -1087,8 +1083,6 @@ PresentOutcome VulkanRenderer::present(std::uint32_t frameSlot, std::uint32_t im
         // The pinned NDK exposes the EXT declaration. The KHR promotion uses the
         // same structure type and feature ABI; the selected device extension name
         // is still negotiated and enabled independently above.
-        VkSwapchainPresentFenceInfoEXT fenceInfoExt{
-            VK_STRUCTURE_TYPE_SWAPCHAIN_PRESENT_FENCE_INFO_EXT};
         fenceInfoExt.swapchainCount = 1;
         fenceInfoExt.pFences = &presentFence;
         presentInfo.pNext = &fenceInfoExt;
@@ -1097,17 +1091,21 @@ PresentOutcome VulkanRenderer::present(std::uint32_t frameSlot, std::uint32_t im
     const VkResult result = vkQueuePresentKHR(presentQueue_, &presentInfo);
     if (result == VK_SUCCESS || result == VK_SUBOPTIMAL_KHR) {
         if (presentFence != VK_NULL_HANDLE) {
-            slot.presentComplete = presentFence;
-            slot.presentGeneration = activeSwapchain_->generation;
-            slot.presentCompletionUnknown = false;
+            activeSwapchain_->presentComplete[imageIndex] = presentFence;
+            activeSwapchain_->presentCompletionUnknown[imageIndex] = false;
+        }
+        if (activeSwapchain_->firstPresentedImage ==
+            std::numeric_limits<std::uint32_t>::max()) {
+            activeSwapchain_->firstPresentedImage = imageIndex;
         }
         return result == VK_SUCCESS ? PresentOutcome::Success : PresentOutcome::Suboptimal;
     }
 
     if (presentFence != VK_NULL_HANDLE) {
-        slot.presentComplete = presentFence;
-        slot.presentGeneration = activeSwapchain_->generation;
-        slot.presentCompletionUnknown = true;
+        activeSwapchain_->presentComplete[imageIndex] = presentFence;
+        activeSwapchain_->presentCompletionUnknown[imageIndex] = true;
+    } else {
+        activeSwapchain_->presentCompletionUnknown[imageIndex] = true;
     }
     presentResultUncertain_ = true;
     if (result == VK_ERROR_OUT_OF_DATE_KHR) return PresentOutcome::OutOfDate;
@@ -1116,41 +1114,88 @@ PresentOutcome VulkanRenderer::present(std::uint32_t frameSlot, std::uint32_t im
     return PresentOutcome::Error;
 }
 
-bool VulkanRenderer::waitForPresentFence(FrameSlot& slot) {
-    if (slot.presentComplete == VK_NULL_HANDLE) return true;
-    if (slot.presentCompletionUnknown) return false;
-    const VkResult result = vkWaitForFences(device_, 1, &slot.presentComplete, VK_TRUE,
-                                            kFenceWaitTimeoutNs);
+bool VulkanRenderer::releaseAcquiredImage(std::uint32_t frameSlot,
+                                          std::uint32_t imageIndex) {
+    if (!maintenancePresentFencesEnabled_ || !activeSwapchain_ ||
+        frameSlot >= kFrameSlotCount || imageIndex >= activeSwapchain_->images.size()) {
+        return false;
+    }
+    auto releaseImages = reinterpret_cast<PFN_vkReleaseSwapchainImagesEXT>(
+        vkGetDeviceProcAddr(device_, "vkReleaseSwapchainImagesKHR"));
+    if (releaseImages == nullptr) {
+        releaseImages = reinterpret_cast<PFN_vkReleaseSwapchainImagesEXT>(
+            vkGetDeviceProcAddr(device_, "vkReleaseSwapchainImagesEXT"));
+    }
+    if (releaseImages == nullptr) return false;
+
+    VkReleaseSwapchainImagesInfoEXT releaseInfo{
+        VK_STRUCTURE_TYPE_RELEASE_SWAPCHAIN_IMAGES_INFO_EXT};
+    releaseInfo.swapchain = activeSwapchain_->handle;
+    releaseInfo.imageIndexCount = 1;
+    releaseInfo.pImageIndices = &imageIndex;
+    if (releaseImages(device_, &releaseInfo) != VK_SUCCESS) return false;
+
+    // Release does not consume the acquire semaphore. Consume it before the
+    // single frame slot can be reused, then let its fence establish graphics
+    // queue completion for the teardown path.
+    FrameSlot& slot = frameSlots_[frameSlot];
+    VkResult result = vkResetFences(device_, 1, &slot.renderComplete);
+    if (result != VK_SUCCESS) return false;
+    const VkPipelineStageFlags waitStage = VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT;
+    VkSubmitInfo consumeAcquire{VK_STRUCTURE_TYPE_SUBMIT_INFO};
+    consumeAcquire.waitSemaphoreCount = 1;
+    consumeAcquire.pWaitSemaphores = &slot.imageAvailable;
+    consumeAcquire.pWaitDstStageMask = &waitStage;
+    result = vkQueueSubmit(graphicsQueue_, 1, &consumeAcquire, slot.renderComplete);
+    if (result != VK_SUCCESS) {
+        logError("vkQueueSubmit(consume-acquire-semaphore)", result);
+        return false;
+    }
+    return true;
+}
+
+bool VulkanRenderer::waitForPresentFence(SwapchainResources& swapchain,
+                                          std::uint32_t imageIndex) {
+    if (imageIndex >= swapchain.presentComplete.size()) return false;
+    if (swapchain.presentCompletionUnknown[imageIndex]) return false;
+    if (swapchain.presentComplete[imageIndex] == VK_NULL_HANDLE) return true;
+    const VkResult result = vkWaitForFences(device_, 1, &swapchain.presentComplete[imageIndex],
+                                            VK_TRUE, kFenceWaitTimeoutNs);
     if (result != VK_SUCCESS) {
         if (result == VK_TIMEOUT) retirementWaitTimedOut_ = true;
         logError("vkWaitForFences(present-retirement)", result);
         return false;
     }
-    completePresentFence(slot);
+    completePresentFence(swapchain, imageIndex);
     return true;
 }
 
-void VulkanRenderer::completePresentFence(FrameSlot& slot) {
-    if (slot.presentComplete != VK_NULL_HANDLE) {
-        vkDestroyFence(device_, slot.presentComplete, nullptr);
-        slot.presentComplete = VK_NULL_HANDLE;
+void VulkanRenderer::completePresentFence(SwapchainResources& swapchain,
+                                          std::uint32_t imageIndex) {
+    if (imageIndex < swapchain.presentComplete.size() &&
+        swapchain.presentComplete[imageIndex] != VK_NULL_HANDLE) {
+        vkDestroyFence(device_, swapchain.presentComplete[imageIndex], nullptr);
+        swapchain.presentComplete[imageIndex] = VK_NULL_HANDLE;
     }
-    slot.presentGeneration = 0;
-    slot.presentCompletionUnknown = false;
+    if (imageIndex < swapchain.presentCompletionUnknown.size()) {
+        swapchain.presentCompletionUnknown[imageIndex] = false;
+    }
 }
 
 bool VulkanRenderer::waitForSwapchainRetirement(std::uint64_t generation) {
-    for (FrameSlot& slot : frameSlots_) {
-        const VkResult renderWait = vkWaitForFences(device_, 1, &slot.renderComplete, VK_TRUE,
-                                                    kFenceWaitTimeoutNs);
-        if (renderWait != VK_SUCCESS) {
-            if (renderWait == VK_TIMEOUT) retirementWaitTimedOut_ = true;
-            logError("vkWaitForFences(retired-render-use)", renderWait);
-            return false;
-        }
-        if (slot.presentGeneration == generation && !waitForPresentFence(slot)) return false;
+    if (!activeSwapchain_ || activeSwapchain_->generation != generation) return false;
+    FrameSlot& slot = frameSlots_[frameCoordinator_.currentFrameSlot()];
+    const VkResult renderWait = vkWaitForFences(device_, 1, &slot.renderComplete, VK_TRUE,
+                                                kFenceWaitTimeoutNs);
+    if (renderWait != VK_SUCCESS) {
+        if (renderWait == VK_TIMEOUT) retirementWaitTimedOut_ = true;
+        logError("vkWaitForFences(retired-render-use)", renderWait);
+        return false;
     }
-    setRetirementPath("same-surface-oldSwapchain-present-fences");
+    for (std::uint32_t imageIndex = 0; imageIndex < activeSwapchain_->images.size(); ++imageIndex) {
+        if (!waitForPresentFence(*activeSwapchain_, imageIndex)) return false;
+    }
+    setRetirementPath("same-surface-present-fence-retired");
     return true;
 }
 
@@ -1162,6 +1207,7 @@ void VulkanRenderer::setRetirementPath(const char* path) {
 bool VulkanRenderer::teardownSurface(bool terminalTeardown) {
     ready_.store(false, std::memory_order_release);
     fifoReady_.store(false, std::memory_order_release);
+    if (acquiredImageResourcesRetained_) return false;
     if (device_ != VK_NULL_HANDLE) {
         // This is a conventional queue/device idle teardown accommodation. It
         // is not a formal presentation-engine retirement proof.
@@ -1171,17 +1217,27 @@ bool VulkanRenderer::teardownSurface(bool terminalTeardown) {
         if (!waitForDeviceIdleForRetirement("vkDeviceWaitIdle(surface-teardown)", failurePath)) {
             return false;
         }
+        const auto retirePresentFences = [this](SwapchainResources* swapchain) {
+            if (swapchain == nullptr) return true;
+            for (std::uint32_t imageIndex = 0;
+                 imageIndex < swapchain->presentComplete.size(); ++imageIndex) {
+                if (!waitForPresentFence(*swapchain, imageIndex)) return false;
+            }
+            return true;
+        };
+        if (!retirePresentFences(activeSwapchain_.get())) {
+            failTerminal("present-fence-retirement-unconfirmed-resources-retained");
+            return false;
+        }
+        for (auto& retired : retiredSwapchains_) {
+            if (!retirePresentFences(retired.get())) {
+                failTerminal("retired-present-fence-unconfirmed-resources-retained");
+                return false;
+            }
+        }
         setRetirementPath(terminalTeardown
                               ? "terminal-teardown-device-idle-no-present-engine-proof"
                               : "surface-teardown-device-idle-no-present-engine-proof");
-        for (FrameSlot& slot : frameSlots_) {
-            if (slot.presentComplete != VK_NULL_HANDLE) {
-                vkDestroyFence(device_, slot.presentComplete, nullptr);
-                slot.presentComplete = VK_NULL_HANDLE;
-                slot.presentGeneration = 0;
-                slot.presentCompletionUnknown = false;
-            }
-        }
         if (activeSwapchain_) {
             destroySwapchainResources(activeSwapchain_.get());
             activeSwapchain_.reset();
@@ -1204,7 +1260,6 @@ void VulkanRenderer::destroyDeviceResources() {
     }
     // Callers must first establish quiescence with teardownSurface.
     for (FrameSlot& slot : frameSlots_) {
-        if (slot.presentComplete != VK_NULL_HANDLE) vkDestroyFence(device_, slot.presentComplete, nullptr);
         if (slot.renderComplete != VK_NULL_HANDLE) vkDestroyFence(device_, slot.renderComplete, nullptr);
         if (slot.imageAvailable != VK_NULL_HANDLE) vkDestroySemaphore(device_, slot.imageAvailable, nullptr);
         slot = FrameSlot{};

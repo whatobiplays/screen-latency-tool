@@ -4,7 +4,12 @@
 
 int main() {
     using screen_latency::DeviceIdleDisposition;
+    using screen_latency::AcquiredImageRecoveryPath;
+    using screen_latency::SwapchainRecreationPath;
     using screen_latency::classifyDeviceIdleResult;
+    using screen_latency::chooseAcquiredImageRecoveryPath;
+    using screen_latency::chooseSwapchainRecreationPath;
+    using screen_latency::coreDeferredRetirementProven;
     using screen_latency::permitsDeviceResourceRetirement;
 
     constexpr std::int32_t kSuccess = 0;
@@ -24,6 +29,27 @@ int main() {
         !permitsDeviceResourceRetirement(success) ||
         !permitsDeviceResourceRetirement(deviceLost) ||
         permitsDeviceResourceRetirement(otherFailure)) {
+        return 1;
+    }
+    if (chooseAcquiredImageRecoveryPath(true, true, false) !=
+            AcquiredImageRecoveryPath::PresentBlackFallback ||
+        chooseAcquiredImageRecoveryPath(true, false, true) !=
+            AcquiredImageRecoveryPath::ReleaseWithoutPresent ||
+        chooseAcquiredImageRecoveryPath(false, false, false) !=
+            AcquiredImageRecoveryPath::RetainAndFail) {
+        return 1;
+    }
+    if (chooseSwapchainRecreationPath(true, false, 0) !=
+            SwapchainRecreationPath::PresentFenceRetirement ||
+        chooseSwapchainRecreationPath(false, false, 0) !=
+            SwapchainRecreationPath::CoreDeferredRetirement ||
+        chooseSwapchainRecreationPath(false, false, 1) !=
+            SwapchainRecreationPath::SurfaceReplacement ||
+        chooseSwapchainRecreationPath(true, true, 0) !=
+            SwapchainRecreationPath::SurfaceReplacement ||
+        !coreDeferredRetirementProven(2, 2, 0xffffffffu) ||
+        coreDeferredRetirementProven(0xffffffffu, 2, 0xffffffffu) ||
+        coreDeferredRetirementProven(2, 1, 0xffffffffu)) {
         return 1;
     }
     return 0;

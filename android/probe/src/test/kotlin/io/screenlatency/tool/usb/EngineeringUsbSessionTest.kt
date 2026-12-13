@@ -362,6 +362,7 @@ class EngineeringUsbSessionTest {
         )
         val clock = FakeClock()
         var armCalls = 0
+        var validatedSession: EngineeringInfo? = null
 
         val result = session.runEngineeringPulse(
             durationMs = 250,
@@ -375,10 +376,17 @@ class EngineeringUsbSessionTest {
                 assertEquals(listOf(1L), connection.requestIds)
                 assertEquals(3L, stateStore.loadNextRequestId())
             },
+            onValidatedSessionBeforeFirstPulseOut = { information ->
+                validatedSession = information
+                assertTrue(information.usbSessionValid)
+                assertTrue(information.usbSessionGeneration > 0L)
+                assertEquals(listOf(0xE001), connection.commands)
+            },
         )
 
         assertEquals(PulseRunResult.Completed, result)
         assertEquals(1, armCalls)
+        assertTrue(validatedSession != null)
         assertEquals(7L, stateStore.loadNextRequestId())
         assertEquals(listOf(0xE001, 0xE002, 0xE001, 0xE001, 0xE001, 0xE001), connection.commands)
         assertResourcesClosed(connection)

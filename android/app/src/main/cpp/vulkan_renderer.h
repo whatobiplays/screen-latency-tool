@@ -56,9 +56,6 @@ class VulkanRenderer final : public PresentationBackend {
     struct FrameSlot {
         VkSemaphore imageAvailable = VK_NULL_HANDLE;
         VkFence renderComplete = VK_NULL_HANDLE;
-        VkFence presentComplete = VK_NULL_HANDLE;
-        std::uint64_t presentGeneration = 0;
-        bool presentCompletionUnknown = false;
     };
 
     bool createInstance();
@@ -74,12 +71,15 @@ class VulkanRenderer final : public PresentationBackend {
     bool createSwapchainResources(SwapchainResources* resources);
     void destroySwapchainResources(SwapchainResources* resources);
     void setRetirementPath(const char* path);
-    bool waitForPresentFence(FrameSlot& slot);
+    bool waitForPresentFence(SwapchainResources& swapchain, std::uint32_t imageIndex);
     bool waitForSwapchainRetirement(std::uint64_t generation);
+    bool releaseAcquiredImage(std::uint32_t frameSlot, std::uint32_t imageIndex);
     bool waitForDeviceIdleForRetirement(const char* operation,
                                         const char* failureRetirementPath);
     void failTerminal(const char* reason);
-    void completePresentFence(FrameSlot& slot);
+    void completePresentFence(SwapchainResources& swapchain, std::uint32_t imageIndex);
+    void recoverAcquiredImage(std::uint32_t frameSlot, std::uint32_t imageIndex,
+                              const char* terminalReason);
     bool initializeForWindow();
     bool teardownSurface(bool terminalTeardown);
     void destroyDeviceResources();
@@ -97,10 +97,12 @@ class VulkanRenderer final : public PresentationBackend {
     std::uint32_t presentQueueFamily_ = 0;
     std::uint32_t instanceApiVersion_ = VK_API_VERSION_1_0;
     VkCommandPool commandPool_ = VK_NULL_HANDLE;
-    FrameSlot frameSlots_[2];
+    // The frame slot owns only submission synchronization; presentation waits
+    // and render-finished semaphores belong to each swapchain image generation.
+    FrameSlot frameSlots_[kFrameSlotCount];
     std::unique_ptr<SwapchainResources> activeSwapchain_;
     std::vector<std::unique_ptr<SwapchainResources>> retiredSwapchains_;
-    FrameCoordinator frameCoordinator_{2};
+    FrameCoordinator frameCoordinator_{kFrameSlotCount};
     std::atomic<bool> ready_{false};
     std::atomic<bool> fifoReady_{false};
     std::atomic<std::uint64_t> renderedFrameCount_{0};
@@ -114,6 +116,7 @@ class VulkanRenderer final : public PresentationBackend {
     bool properties2Enabled_ = false;
     bool surfaceCapabilities2Enabled_ = false;
     bool presentResultUncertain_ = false;
+    bool acquiredImageResourcesRetained_ = false;
     VulkanMaintenanceDiagnostics maintenanceDiagnostics_;
     std::uint64_t nextSwapchainGeneration_ = 0;
     mutable std::mutex configurationMutex_;

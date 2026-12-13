@@ -71,16 +71,18 @@ class GameActivityVulkanSmokeTest {
 
             SystemClock.sleep(2)
             assertTrue("Android gamepad down event was rejected", injectGamepadPress(automation))
-            val whitePresented = waitUntil(scenario) { snapshot ->
-                snapshot.downSeen && snapshot.whitePresented && snapshot.softwareSmokeDownCount == 1L
+            val provisionalInputPresented = waitUntil(scenario) { snapshot ->
+                snapshot.downSeen && snapshot.upSeen && snapshot.whitePresented &&
+                    snapshot.blackPresentedAfterWhite && snapshot.acknowledgedSequence == 0L &&
+                    snapshot.softwareSmokeDownCount == 1L && snapshot.softwareSmokeUpCount == 1L
             }
-            if (!whitePresented) {
+            if (!provisionalInputPresented) {
                 var failureEvidence = ""
                 scenario.onActivity { activity ->
                     val current = activity.softwareSmokeSnapshotForTest()
                     failureEvidence = "snapshot=$current\n${activity.softwareSmokeDiagnosticsForTest()}"
                 }
-                assertTrue("GameActivity did not present the native white stimulus: $failureEvidence", whitePresented)
+                assertTrue("Pre-ack input did not produce provisional white and later black frames: $failureEvidence", provisionalInputPresented)
             }
 
             var usbCompletionAccepted = false
@@ -95,6 +97,11 @@ class GameActivityVulkanSmokeTest {
                 "Native state rejected the software USB completion: $usbCompletionEvidence",
                 usbCompletionAccepted,
             )
+            var delayedAcknowledgementAccepted = false
+            scenario.onActivity { activity ->
+                delayedAcknowledgementAccepted = activity.acknowledgeSoftwareSmokeForTest()
+            }
+            assertTrue("Native state rejected the delayed firmware acknowledgement", delayedAcknowledgementAccepted)
             val sealed = waitUntil(scenario) { snapshot ->
                 snapshot.available && snapshot.phase == PHASE_SEALED &&
                     snapshot.blackPresentedAfterWhite && snapshot.softwareSmokeUpCount == 1L
@@ -126,7 +133,27 @@ class GameActivityVulkanSmokeTest {
                 assertTrue("FIFO swapchain configuration was not exposed", diagnostics.contains("present_mode=VK_PRESENT_MODE_FIFO_KHR"))
                 assertTrue("Android display mode was not exposed", diagnostics.contains("android_display_mode="))
                 assertTrue("Vulkan retirement path was not exposed", diagnostics.contains("renderer_retirement_path="))
+                assertTrue("Pre-ack input was not bound to the delayed ACK", diagnostics.contains("sequence=1 input event_uptime_ns="))
             }
+
+            val idleBlackBaselineRestored = waitUntil(scenario) { snapshot ->
+                snapshot.available && snapshot.phase == PHASE_SEALED && snapshot.fifoReady
+            }
+            assertTrue(
+                "Renderer did not restore its black FIFO baseline after sealing",
+                idleBlackBaselineRestored,
+            )
+            scenario.onActivity { activity ->
+                assertTrue("Second active software attempt could not be armed", activity.beginSoftwareSmokeForTest())
+            }
+            scenario.recreate()
+            assertTrue(
+                "Activity recreation did not preserve active-attempt invalidation evidence",
+                waitForDiagnostic(scenario, "failure=lifecycle-changed"),
+            )
+            var recreationEvidence = ""
+            scenario.onActivity { activity -> recreationEvidence = activity.softwareSmokeDiagnosticsForTest() }
+            assertTrue("Recreated Activity did not retain the invalidated attempt", recreationEvidence.contains("phase=invalid"))
         } finally {
             scenario.close()
         }

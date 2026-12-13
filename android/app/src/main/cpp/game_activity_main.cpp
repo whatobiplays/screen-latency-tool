@@ -82,13 +82,18 @@ void NativeRuntime::run() {
     renderer_.shutdown();
 }
 
-bool NativeRuntime::armAttempt(std::uint64_t generation, std::int64_t armedAtUptimeMs) {
+bool NativeRuntime::armAttempt(std::uint64_t generation, std::int64_t armedAtUptimeMs,
+                               std::uint64_t fixtureLifecycleGeneration,
+                               std::uint64_t usbSessionGeneration) {
     if (!renderer_.readyForArm() || !renderer_.fifoReady() ||
         !stimulusState_.blackBaselinePresented()) {
         return false;
     }
+    if (!softwareSmokeMode_.load(std::memory_order_acquire) &&
+        (fixtureLifecycleGeneration == 0 || usbSessionGeneration == 0)) return false;
     return stimulusState_.arm(generation, armedAtUptimeMs, renderer_.fifoReady(),
-                              stimulusState_.blackBaselinePresented());
+                              stimulusState_.blackBaselinePresented(),
+                              fixtureLifecycleGeneration, usbSessionGeneration);
 }
 
 bool NativeRuntime::acknowledgeSequence(std::uint64_t generation, std::uint64_t sequence) {
@@ -112,6 +117,10 @@ bool NativeRuntime::requestInputDrain(std::uint64_t generation) {
 
 void NativeRuntime::invalidateAttempt() {
     stimulusState_.lifecycleChanged();
+}
+
+bool NativeRuntime::invalidateAttemptForGeneration(std::uint64_t generation) {
+    return stimulusState_.invalidate(generation, AttemptFailure::LifecycleChanged);
 }
 
 AttemptSnapshot NativeRuntime::attemptSnapshot() {
@@ -142,10 +151,20 @@ bool NativeRuntime::beginSoftwareSmoke(std::uint64_t generation,
         !armAttempt(generation, armedAtUptimeMs)) {
         return false;
     }
-    return stimulusState_.acknowledge(generation, 1);
+    return true;
 #else
     (void)generation;
     (void)armedAtUptimeMs;
+    return false;
+#endif
+}
+
+bool NativeRuntime::acknowledgeSoftwareSmokeForTest() {
+#if defined(SCREEN_LATENCY_TEST_SMOKE)
+    if (!softwareSmokeMode_.load(std::memory_order_acquire)) return false;
+    const AttemptSnapshot snapshot = stimulusState_.snapshot();
+    return snapshot.generation != 0 && stimulusState_.acknowledge(snapshot.generation, 1);
+#else
     return false;
 #endif
 }
@@ -253,8 +272,10 @@ void NativeRuntime::processInputBuffer() {
 void NativeRuntime::processKeyEvent(const GameActivityKeyEvent& event) {
     if (!isGamepadSource(event.source)) return;
     nativeInputEventCount_.fetch_add(1, std::memory_order_relaxed);
+    const std::int64_t receivedAtUptimeNs = uptimeNanos();
     std::int64_t eventTimeUptimeNs = -1;
-    if (!gameActivityEventTimeToUptimeNanos(event.eventTime, uptimeNanos(), &eventTimeUptimeNs)) {
+    if (!gameActivityEventTimeToUptimeNanos(event.eventTime, receivedAtUptimeNs,
+                                            &eventTimeUptimeNs)) {
         eventTimeUptimeNs = -1;
     }
 
@@ -279,7 +300,7 @@ void NativeRuntime::processKeyEvent(const GameActivityKeyEvent& event) {
         event.repeatCount,
         identity.fromSystem,
         identity.fixtureAssociated,
-    });
+    }, receivedAtUptimeNs);
 #if defined(SCREEN_LATENCY_TEST_SMOKE)
     if (smokeMode && event.keyCode == StimulusState::kButtonAKeyCode && event.repeatCount == 0) {
         if (event.action == AKEY_EVENT_ACTION_DOWN) {

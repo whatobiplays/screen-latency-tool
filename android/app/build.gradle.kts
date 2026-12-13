@@ -3,6 +3,8 @@ plugins {
 }
 
 android {
+    ndkVersion = "28.2.13676358"
+
     namespace = "io.screenlatency.tool"
     compileSdk = 36
     testBuildType = "softwareSmoke"

@@ -23,16 +23,16 @@ bool isUsableAcquire(PresentOutcome outcome) {
 bool gameActivityEventTimeToUptimeNanos(std::int64_t eventTimeNs,
                                         std::int64_t currentUptimeNs,
                                         std::int64_t* eventTimeUptimeNs) {
-    constexpr std::int64_t kMaximumFutureSkewNs = 1'000'000'000;
     if (eventTimeUptimeNs == nullptr || eventTimeNs < 0 || currentUptimeNs < 0 ||
-        currentUptimeNs > std::numeric_limits<std::int64_t>::max() - kMaximumFutureSkewNs ||
-        eventTimeNs > currentUptimeNs + kMaximumFutureSkewNs) return false;
+        eventTimeNs > currentUptimeNs) return false;
     *eventTimeUptimeNs = eventTimeNs;
     return true;
 }
 
 bool StimulusState::arm(std::uint64_t generation, std::int64_t armedAtUptimeMs,
-                        bool fifoReady, bool blackBaselinePresented) {
+                        bool fifoReady, bool blackBaselinePresented,
+                        std::uint64_t fixtureLifecycleGeneration,
+                        std::uint64_t usbSessionGeneration) {
     std::lock_guard<std::mutex> guard(mutex_);
     if (generation == 0 || generation <= lastGeneration_ || armedAtUptimeMs < 0 || !fifoReady ||
         !blackBaselinePresented || !blackBaselinePresented_) {
@@ -46,6 +46,8 @@ bool StimulusState::arm(std::uint64_t generation, std::int64_t armedAtUptimeMs,
     phase_ = AttemptPhase::AwaitingAcknowledgement;
     failure_ = AttemptFailure::None;
     generation_ = generation;
+    fixtureLifecycleGeneration_ = fixtureLifecycleGeneration;
+    usbSessionGeneration_ = usbSessionGeneration;
     lastGeneration_ = generation;
     acknowledgedSequence_ = 0;
     armedAtUptimeMs_ = armedAtUptimeMs;
@@ -64,8 +66,24 @@ bool StimulusState::arm(std::uint64_t generation, std::int64_t armedAtUptimeMs,
 }
 
 void StimulusState::acceptInput(const NativeKeyEvent& event) {
+    acceptInput(event, event.eventTimeUptimeNs);
+}
+
+void StimulusState::acceptInput(const NativeKeyEvent& event, std::int64_t receivedAtUptimeNs) {
     std::lock_guard<std::mutex> guard(mutex_);
     if (!isAttemptOpenLocked()) return;
+
+    if (event.eventTimeUptimeNs < 0 || receivedAtUptimeNs < event.eventTimeUptimeNs) {
+        appendInputDiagnosticLocked(event, false, receivedAtUptimeNs);
+        invalidateLocked(AttemptFailure::InvalidTimestamp);
+        return;
+    }
+    if (phase_ == AttemptPhase::Reconciling &&
+        receivedAtUptimeNs / 1'000'000 >= reconciliationDeadlineUptimeMs_) {
+        appendInputDiagnosticLocked(event, false, receivedAtUptimeNs);
+        invalidateLocked(AttemptFailure::ReconciliationTimedOut);
+        return;
+    }
 
     const bool validSource = hasSource(event.source, kGamepadSource) ||
                              hasSource(event.source, kJoystickSource);
@@ -75,18 +93,18 @@ void StimulusState::acceptInput(const NativeKeyEvent& event) {
                                  event.repeatCount == 0 && event.fromSystem &&
                                  event.associatedWithValidatedFixture && validSource;
     if (!basicInputValid) {
-        appendInputDiagnosticLocked(event, false);
+        appendInputDiagnosticLocked(event, false, receivedAtUptimeNs);
         invalidateLocked(AttemptFailure::InvalidInput);
         return;
     }
 
     if (event.action == kActionDown) {
         if (downSeen_ || upSeen_) {
-            appendInputDiagnosticLocked(event, false);
+            appendInputDiagnosticLocked(event, false, receivedAtUptimeNs);
             invalidateLocked(AttemptFailure::DuplicateOrOutOfOrderInput);
             return;
         }
-        appendInputDiagnosticLocked(event, true);
+        appendInputDiagnosticLocked(event, true, receivedAtUptimeNs);
         downSeen_ = true;
         downAtUptimeNs_ = event.eventTimeUptimeNs;
         downDeviceId_ = event.deviceId;
@@ -95,27 +113,27 @@ void StimulusState::acceptInput(const NativeKeyEvent& event) {
 
     if (event.action == kActionUp) {
         if (!downSeen_ || upSeen_) {
-            appendInputDiagnosticLocked(event, false);
+            appendInputDiagnosticLocked(event, false, receivedAtUptimeNs);
             invalidateLocked(AttemptFailure::DuplicateOrOutOfOrderInput);
             return;
         }
         if (event.deviceId != downDeviceId_) {
-            appendInputDiagnosticLocked(event, false);
+            appendInputDiagnosticLocked(event, false, receivedAtUptimeNs);
             invalidateLocked(AttemptFailure::DeviceChanged);
             return;
         }
         if (event.eventTimeUptimeNs < downAtUptimeNs_) {
-            appendInputDiagnosticLocked(event, false);
+            appendInputDiagnosticLocked(event, false, receivedAtUptimeNs);
             invalidateLocked(AttemptFailure::DuplicateOrOutOfOrderInput);
             return;
         }
-        appendInputDiagnosticLocked(event, true);
+        appendInputDiagnosticLocked(event, true, receivedAtUptimeNs);
         upSeen_ = true;
         trySealLocked();
         return;
     }
 
-    appendInputDiagnosticLocked(event, false);
+    appendInputDiagnosticLocked(event, false, receivedAtUptimeNs);
     invalidateLocked(AttemptFailure::InvalidInput);
 }
 
@@ -132,14 +150,18 @@ bool StimulusState::acknowledge(std::uint64_t generation, std::uint64_t sequence
         return false;
     }
     acknowledgedSequence_ = sequence;
-    for (DiagnosticRecord& event : diagnosticEvents_) {
+    const auto bindAcknowledgement = [generation, sequence](auto& events) {
+      for (DiagnosticRecord& event : events) {
         const bool acceptedEvent = event.kind == DiagnosticKind::Input
                                        ? event.accepted
                                        : event.submitted && event.presentation == PresentOutcome::Success;
         if (event.generation == generation && event.acknowledgedSequence == 0 && acceptedEvent) {
             event.acknowledgedSequence = sequence;
         }
-    }
+      }
+    };
+    bindAcknowledgement(criticalDiagnosticEvents_);
+    bindAcknowledgement(frameDiagnosticEvents_);
     phase_ = usbSucceeded_ ? AttemptPhase::Reconciling : AttemptPhase::Active;
     trySealLocked();
     return true;
@@ -149,6 +171,10 @@ bool StimulusState::finishUsb(std::uint64_t generation, bool succeeded,
                               std::int64_t completedAtUptimeMs) {
     std::lock_guard<std::mutex> guard(mutex_);
     if (generation == 0 || generation != generation_ || !isAttemptOpenLocked()) return false;
+    if (completedAtUptimeMs < armedAtUptimeMs_) {
+        invalidateLocked(AttemptFailure::InvalidTimestamp);
+        return false;
+    }
     if (!succeeded) {
         invalidateLocked(AttemptFailure::UsbFailed);
         return false;
@@ -182,6 +208,13 @@ bool StimulusState::closeInputIngressAfterDrain(std::uint64_t generation) {
 void StimulusState::invalidate(AttemptFailure failure) {
     std::lock_guard<std::mutex> guard(mutex_);
     invalidateLocked(failure == AttemptFailure::None ? AttemptFailure::UsbFailed : failure);
+}
+
+bool StimulusState::invalidate(std::uint64_t generation, AttemptFailure failure) {
+    std::lock_guard<std::mutex> guard(mutex_);
+    if (generation == 0 || generation != generation_ || !isAttemptOpenLocked()) return false;
+    invalidateLocked(failure == AttemptFailure::None ? AttemptFailure::LifecycleChanged : failure);
+    return true;
 }
 
 void StimulusState::lifecycleChanged() {
@@ -267,7 +300,7 @@ AttemptSnapshot StimulusState::snapshot() const {
 
 std::size_t StimulusState::diagnosticEventCount() const {
     std::lock_guard<std::mutex> guard(mutex_);
-    return diagnosticEvents_.size();
+    return criticalDiagnosticEvents_.size() + frameDiagnosticEvents_.size();
 }
 
 std::string StimulusState::diagnostics() const {
@@ -275,16 +308,20 @@ std::string StimulusState::diagnostics() const {
     std::ostringstream output;
     output << "attempt generation=" << generation_
            << " sequence=" << acknowledgedSequence_
+           << " fixture_lifecycle_generation=" << fixtureLifecycleGeneration_
+           << " usb_session_generation=" << usbSessionGeneration_
            << " phase=" << phaseName(phase_)
            << " failure=" << failureName(failure_)
            << " ingress_open=" << (inputIngressOpen_ ? "true" : "false")
            << " frames=" << successfulFrames_
            << " dropped=" << droppedDiagnosticEvents_ << '\n';
-    for (const DiagnosticRecord& event : diagnosticEvents_) {
+    const auto appendEvents = [&output](const auto& events) {
+      for (const DiagnosticRecord& event : events) {
         output << "generation=" << event.generation
                << " sequence=" << event.acknowledgedSequence;
         if (event.kind == DiagnosticKind::Input) {
             output << " input event_uptime_ns=" << event.eventTimeUptimeNs
+                   << " received_at_uptime_ns=" << event.receivedAtUptimeNs
                    << " action=" << event.action
                    << " key=" << event.keyCode
                    << " device=" << event.deviceId
@@ -311,7 +348,10 @@ std::string StimulusState::diagnostics() const {
                    << " presentation=" << result;
         }
         output << '\n';
-    }
+      }
+    };
+    appendEvents(criticalDiagnosticEvents_);
+    appendEvents(frameDiagnosticEvents_);
     return output.str();
 }
 
@@ -351,16 +391,18 @@ StimulusColor StimulusState::colorLocked() const {
     return StimulusColor::Black;
 }
 
-void StimulusState::appendInputDiagnosticLocked(const NativeKeyEvent& event, bool accepted) {
-    if (diagnosticEvents_.size() == kDiagnosticEventCapacity) {
-        diagnosticEvents_.pop_front();
+void StimulusState::appendInputDiagnosticLocked(const NativeKeyEvent& event, bool accepted,
+                                                std::int64_t receivedAtUptimeNs) {
+    if (criticalDiagnosticEvents_.size() == kCriticalDiagnosticEventCapacity) {
+        criticalDiagnosticEvents_.pop_front();
         ++droppedDiagnosticEvents_;
     }
-    diagnosticEvents_.push_back(DiagnosticRecord{
+    criticalDiagnosticEvents_.push_back(DiagnosticRecord{
         DiagnosticKind::Input,
         generation_,
         acknowledgedSequence_,
         event.eventTimeUptimeNs,
+        receivedAtUptimeNs,
         event.action,
         event.keyCode,
         event.deviceId,
@@ -382,14 +424,15 @@ void StimulusState::appendFrameDiagnosticLocked(const FrameSample& sample,
                                                  std::int64_t submissionCallUptimeNs,
                                                  bool submitted,
                                                  PresentOutcome presentation) {
-    if (diagnosticEvents_.size() == kDiagnosticEventCapacity) {
-        diagnosticEvents_.pop_front();
+    if (frameDiagnosticEvents_.size() == kDiagnosticEventCapacity) {
+        frameDiagnosticEvents_.pop_front();
         ++droppedDiagnosticEvents_;
     }
-    diagnosticEvents_.push_back(DiagnosticRecord{
+    frameDiagnosticEvents_.push_back(DiagnosticRecord{
         DiagnosticKind::Frame,
         sample.attemptGeneration,
         acknowledgedSequence_,
+        0,
         0,
         0,
         0,
@@ -409,7 +452,9 @@ void StimulusState::appendFrameDiagnosticLocked(const FrameSample& sample,
 }
 
 FrameCoordinator::FrameCoordinator(std::uint32_t frameSlotCount) : frameSlotCount_(frameSlotCount) {
-    if (frameSlotCount_ == 0) throw std::invalid_argument("frame slot count must be positive");
+    if (frameSlotCount_ != kFrameSlotCount) {
+        throw std::invalid_argument("the approved renderer policy allows one frame in flight");
+    }
 }
 
 PresentOutcome FrameCoordinator::draw(PresentationBackend& backend, StimulusState& state) {

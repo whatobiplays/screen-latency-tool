@@ -36,11 +36,16 @@ jlongArray snapshotArray(JNIEnv* env, screen_latency::NativeRuntime& runtime) {
 
 extern "C" JNIEXPORT jboolean JNICALL
 Java_io_screenlatency_tool_NativeStimulusBridge_armAttempt(JNIEnv*, jclass, jlong generation,
-                                                           jlong armedAtUptimeMs) {
+                                                           jlong armedAtUptimeMs,
+                                                           jlong fixtureLifecycleGeneration,
+                                                           jlong usbSessionGeneration) {
     const auto runtime = screen_latency::activeRuntime();
     return runtime != nullptr && generation > 0 && armedAtUptimeMs >= 0 &&
+                   fixtureLifecycleGeneration >= 0 && usbSessionGeneration >= 0 &&
                    runtime->armAttempt(static_cast<std::uint64_t>(generation),
-                                       static_cast<std::int64_t>(armedAtUptimeMs))
+                                       static_cast<std::int64_t>(armedAtUptimeMs),
+                                       static_cast<std::uint64_t>(fixtureLifecycleGeneration),
+                                       static_cast<std::uint64_t>(usbSessionGeneration))
                ? JNI_TRUE
                : JNI_FALSE;
 }
@@ -84,6 +89,16 @@ Java_io_screenlatency_tool_NativeStimulusBridge_invalidateAttempt(JNIEnv*, jclas
     if (const auto runtime = screen_latency::activeRuntime()) runtime->invalidateAttempt();
 }
 
+extern "C" JNIEXPORT jboolean JNICALL
+Java_io_screenlatency_tool_NativeStimulusBridge_invalidateAttemptForGeneration(
+    JNIEnv*, jclass, jlong generation) {
+    const auto runtime = screen_latency::activeRuntime();
+    return runtime != nullptr && generation > 0 &&
+                   runtime->invalidateAttemptForGeneration(static_cast<std::uint64_t>(generation))
+               ? JNI_TRUE
+               : JNI_FALSE;
+}
+
 extern "C" JNIEXPORT jlongArray JNICALL
 Java_io_screenlatency_tool_NativeStimulusBridge_attemptSnapshotValues(JNIEnv* env, jclass) {
     const auto runtime = screen_latency::activeRuntime();
@@ -113,6 +128,14 @@ Java_io_screenlatency_tool_NativeStimulusBridge_beginSoftwareSmoke(JNIEnv*, jcla
     return runtime != nullptr && generation > 0 && armedAtUptimeMs >= 0 &&
                    runtime->beginSoftwareSmoke(static_cast<std::uint64_t>(generation),
                                                static_cast<std::int64_t>(armedAtUptimeMs))
+               ? JNI_TRUE
+               : JNI_FALSE;
+}
+
+extern "C" JNIEXPORT jboolean JNICALL
+Java_io_screenlatency_tool_NativeStimulusBridge_acknowledgeSoftwareSmokeForTest(JNIEnv*, jclass) {
+    const auto runtime = screen_latency::activeRuntime();
+    return runtime != nullptr && runtime->acknowledgeSoftwareSmokeForTest()
                ? JNI_TRUE
                : JNI_FALSE;
 }

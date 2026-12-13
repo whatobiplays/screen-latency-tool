@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cassert>
+#include <stdexcept>
 #include <cstdint>
 #include <limits>
 #include <string>
@@ -342,7 +343,7 @@ void testFrameCoordinatorSamplesOnlyAfterAcquireAndNeverOnInput() {
     StimulusState failedAttempt;
     presentBaseline(failedAttempt);
     assert(failedAttempt.arm(1, kArmMs, true, true));
-    FrameCoordinator failedFrames(2);
+    FrameCoordinator failedFrames(1);
 
     backend.acquireOutcome = PresentOutcome::OutOfDate;
     const std::uint64_t beforeAcquireFailure = failedAttempt.snapshot().successfulFrames;
@@ -355,7 +356,7 @@ void testFrameCoordinatorSamplesOnlyAfterAcquireAndNeverOnInput() {
     StimulusState state;
     presentBaseline(state);
     assert(state.arm(1, kArmMs, true, true));
-    FrameCoordinator frames(2);
+    FrameCoordinator frames(1);
     backend.operations.clear();
     backend.acquireOutcome = PresentOutcome::Success;
     state.acceptInput(key(0, kArmMs + 2));
@@ -378,7 +379,7 @@ void testFrameCoordinatorSamplesOnlyAfterAcquireAndNeverOnInput() {
 
     assert(frames.draw(backend, state) == PresentOutcome::Success);
     assert(backend.operations[9] == "clock");
-    assert(backend.operations[10].find("record:1:") == 0);
+    assert(backend.operations[10].find("record:0:") == 0);
     assert(backend.operations[10].find(":white") != std::string::npos);
     assert(state.snapshot().successfulFrames == 2);
 
@@ -401,7 +402,7 @@ void testFrameFailuresStopBeforeInvalidEvidenceIsRecorded() {
         presentBaseline(state);
         assert(state.arm(1, kArmMs, true, true));
         state.acceptInput(key(0, kArmMs + 1));
-        FrameCoordinator frames(2);
+        FrameCoordinator frames(1);
         FakeBackend backend;
         backend.recordSucceeds = false;
         assert(frames.draw(backend, state) == PresentOutcome::Error);
@@ -415,7 +416,7 @@ void testFrameFailuresStopBeforeInvalidEvidenceIsRecorded() {
         StimulusState state;
         presentBaseline(state);
         assert(state.arm(1, kArmMs, true, true));
-        FrameCoordinator frames(2);
+        FrameCoordinator frames(1);
         FakeBackend backend;
         backend.submitSucceeds = false;
         assert(frames.draw(backend, state) == PresentOutcome::Error);
@@ -429,7 +430,7 @@ void testFrameFailuresStopBeforeInvalidEvidenceIsRecorded() {
         presentBaseline(state);
         assert(state.arm(1, kArmMs, true, true));
         state.acceptInput(key(0, kArmMs + 1));
-        FrameCoordinator frames(2);
+        FrameCoordinator frames(1);
         FakeBackend backend;
         backend.presentOutcome = PresentOutcome::SurfaceLost;
         assert(frames.draw(backend, state) == PresentOutcome::SurfaceLost);
@@ -442,7 +443,7 @@ void testFrameWaitTimeoutInvalidatesAndRecoversOnLaterPresentation() {
     StimulusState state;
     arm(state);
     state.acceptInput(key(0, kArmMs + 1));
-    FrameCoordinator frames(2);
+    FrameCoordinator frames(1);
     FakeBackend backend;
     backend.waitSucceeds = false;
 
@@ -465,7 +466,7 @@ void testSuboptimalPresentationIsDiagnosticButInvalidatesMeasurement() {
     StimulusState state;
     arm(state);
     state.acceptInput(key(0, kArmMs + 1));
-    FrameCoordinator frames(2);
+    FrameCoordinator frames(1);
     FakeBackend backend;
     backend.presentOutcome = PresentOutcome::Suboptimal;
 
@@ -479,21 +480,93 @@ void testSuboptimalPresentationIsDiagnosticButInvalidatesMeasurement() {
 
 void testBoundedDiagnosticEvents() {
     StimulusState state;
+    arm(state);
+    state.acceptInput(key(0, kArmMs + 1));
+    state.acceptInput(key(1, kArmMs + 2));
     for (std::size_t i = 0; i < StimulusState::kDiagnosticEventCapacity + 3; ++i) {
-        const auto generation = static_cast<std::uint64_t>(i + 1);
-        presentBaseline(state);
-        assert(state.arm(generation, kArmMs, true, true));
-        state.acceptInput(key(0, kArmMs + 1, 4, 97));
+        const FrameSample frame = state.sampleForFrame(uptimeNs(kArmMs + 3 + i));
+        state.noteFrameResult(frame, frame.sampledAtUptimeNs + 1, true, PresentOutcome::Success);
     }
-    assert(state.diagnosticEventCount() == StimulusState::kDiagnosticEventCapacity);
+    assert(state.diagnosticEventCount() == StimulusState::kDiagnosticEventCapacity + 2);
     assert(state.snapshot().droppedDiagnosticEvents == 3);
-    assert(state.snapshot().failure == AttemptFailure::InvalidInput);
+    assert(state.snapshot().downSeen && state.snapshot().upSeen);
+    assert(state.diagnostics().find("input event_uptime_ns=") != std::string::npos);
+    assert(state.diagnostics().find("frame number=") != std::string::npos);
+}
+
+void testOneFrameInFlightAndAttemptScopedLifecycleInvalidation() {
+    bool rejectedTwoSlots = false;
+    try {
+        FrameCoordinator invalid(2);
+    } catch (const std::invalid_argument&) {
+        rejectedTwoSlots = true;
+    }
+    assert(rejectedTwoSlots);
+
+    StimulusState state;
+    presentBaseline(state);
+    assert(state.arm(1, kArmMs, true, true, 7, 23));
+    assert(!state.invalidate(2, AttemptFailure::LifecycleChanged));
+    assert(state.snapshot().phase == AttemptPhase::AwaitingAcknowledgement);
+    assert(state.diagnostics().find("fixture_lifecycle_generation=7") != std::string::npos);
+    assert(state.diagnostics().find("usb_session_generation=23") != std::string::npos);
+    assert(state.invalidate(1, AttemptFailure::LifecycleChanged));
+    assert(state.snapshot().failure == AttemptFailure::LifecycleChanged);
+}
+
+void testInputReceiptAndUsbCompletionTimestampsAreValidated() {
+    {
+        StimulusState state;
+        arm(state);
+        state.acceptInput(key(0, kArmMs + 2), uptimeNs(kArmMs + 1));
+        assert(state.snapshot().phase == AttemptPhase::Invalid);
+        assert(state.snapshot().failure == AttemptFailure::InvalidTimestamp);
+    }
+    {
+        StimulusState state;
+        arm(state);
+        assert(!state.finishUsb(1, true, kArmMs - 1));
+        assert(state.snapshot().failure == AttemptFailure::InvalidTimestamp);
+    }
+    {
+        StimulusState state;
+        arm(state);
+        assert(state.acknowledge(1, 9));
+        assert(state.finishUsb(1, true, kArmMs + 10));
+        state.acceptInput(key(0, kArmMs + 2), uptimeNs(kArmMs + 510));
+        assert(state.snapshot().failure == AttemptFailure::ReconciliationTimedOut);
+    }
+}
+
+void testPreAcknowledgementPressAndReleaseReconcileAfterUsbCompletion() {
+    StimulusState state;
+    arm(state);
+    state.acceptInput(key(0, kArmMs + 2), uptimeNs(kArmMs + 3));
+    const FrameSample white = state.sampleForFrame(uptimeNs(kArmMs + 4));
+    assert(white.color == StimulusColor::White);
+    state.noteFrameResult(white, white.sampledAtUptimeNs + 1, true, PresentOutcome::Success);
+    state.acceptInput(key(1, kArmMs + 5), uptimeNs(kArmMs + 6));
+    const FrameSample black = state.sampleForFrame(uptimeNs(kArmMs + 7));
+    assert(black.color == StimulusColor::Black);
+    state.noteFrameResult(black, black.sampledAtUptimeNs + 1, true, PresentOutcome::Success);
+
+    assert(state.snapshot().phase == AttemptPhase::AwaitingAcknowledgement);
+    assert(state.snapshot().acknowledgedSequence == 0);
+    assert(state.snapshot().whitePresented && state.snapshot().blackPresentedAfterWhite);
+    assert(state.finishUsb(1, true, kArmMs + 8));
+    assert(state.acknowledge(1, 77));
+    assert(state.snapshot().phase == AttemptPhase::Reconciling);
+    assert(state.snapshot().readyForInputDrain);
+    assert(state.closeInputIngressAfterDrain(1));
+    assert(state.snapshot().phase == AttemptPhase::Sealed);
+    assert(state.diagnostics().find("sequence=77 input event_uptime_ns=") != std::string::npos);
 }
 
 void testGameActivityTimestampConversion() {
     std::int64_t converted = -1;
     assert(gameActivityEventTimeToUptimeNanos(1'234'567'890, 1'234'567'890, &converted));
     assert(converted == 1'234'567'890);
+    assert(!gameActivityEventTimeToUptimeNanos(1'234'567'891, 1'234'567'890, &converted));
     assert(!gameActivityEventTimeToUptimeNanos(-1, 1'234'567'890, &converted));
     assert(!gameActivityEventTimeToUptimeNanos(2'235'567'891, 1'234'567'890, &converted));
     assert(!gameActivityEventTimeToUptimeNanos(1, 1'234'567'890, nullptr));
@@ -535,6 +608,9 @@ int main() {
     testFrameWaitTimeoutInvalidatesAndRecoversOnLaterPresentation();
     testSuboptimalPresentationIsDiagnosticButInvalidatesMeasurement();
     testBoundedDiagnosticEvents();
+    testOneFrameInFlightAndAttemptScopedLifecycleInvalidation();
+    testInputReceiptAndUsbCompletionTimestampsAreValidated();
+    testPreAcknowledgementPressAndReleaseReconcileAfterUsbCompletion();
     testGameActivityTimestampConversion();
     testArmMillisecondBoundaryRejectsAmbiguousInput();
 }

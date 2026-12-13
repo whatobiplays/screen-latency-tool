@@ -8,6 +8,8 @@
 
 namespace screen_latency {
 
+inline constexpr std::uint32_t kFrameSlotCount = 1;
+
 enum class StimulusColor { Black, White };
 enum class AttemptPhase { Idle, AwaitingAcknowledgement, Active, Reconciling, Sealed, Invalid };
 enum class AttemptFailure {
@@ -70,16 +72,21 @@ class StimulusState {
     static constexpr int kGamepadSource = 0x00000401;
     static constexpr int kJoystickSource = 0x01000010;
     static constexpr std::size_t kDiagnosticEventCapacity = 256;
+    static constexpr std::size_t kCriticalDiagnosticEventCapacity = 16;
     static constexpr std::int64_t kReconciliationWindowMs = 500;
 
     bool arm(std::uint64_t generation, std::int64_t armedAtUptimeMs, bool fifoReady,
-             bool blackBaselinePresented);
+             bool blackBaselinePresented,
+             std::uint64_t fixtureLifecycleGeneration = 0,
+             std::uint64_t usbSessionGeneration = 0);
     void acceptInput(const NativeKeyEvent& event);
+    void acceptInput(const NativeKeyEvent& event, std::int64_t receivedAtUptimeNs);
     bool acknowledge(std::uint64_t generation, std::uint64_t sequence);
     bool finishUsb(std::uint64_t generation, bool succeeded,
                    std::int64_t completedAtUptimeMs);
     bool closeInputIngressAfterDrain(std::uint64_t generation);
     void invalidate(AttemptFailure failure);
+    bool invalidate(std::uint64_t generation, AttemptFailure failure);
     void lifecycleChanged();
     void advanceTime(std::int64_t nowUptimeMs);
 
@@ -99,6 +106,7 @@ class StimulusState {
         std::uint64_t generation;
         std::uint64_t acknowledgedSequence;
         std::int64_t eventTimeUptimeNs;
+        std::int64_t receivedAtUptimeNs;
         int action;
         int keyCode;
         int deviceId;
@@ -120,7 +128,8 @@ class StimulusState {
     void invalidateLocked(AttemptFailure failure);
     void trySealLocked();
     StimulusColor colorLocked() const;
-    void appendInputDiagnosticLocked(const NativeKeyEvent& event, bool accepted);
+    void appendInputDiagnosticLocked(const NativeKeyEvent& event, bool accepted,
+                                     std::int64_t receivedAtUptimeNs);
     void appendFrameDiagnosticLocked(const FrameSample& sample,
                                      std::int64_t submissionCallUptimeNs,
                                      bool submitted, PresentOutcome presentation);
@@ -129,6 +138,8 @@ class StimulusState {
     AttemptPhase phase_ = AttemptPhase::Idle;
     AttemptFailure failure_ = AttemptFailure::None;
     std::uint64_t generation_ = 0;
+    std::uint64_t fixtureLifecycleGeneration_ = 0;
+    std::uint64_t usbSessionGeneration_ = 0;
     std::uint64_t lastGeneration_ = 0;
     std::uint64_t acknowledgedSequence_ = 0;
     std::int64_t armedAtUptimeMs_ = 0;
@@ -146,7 +157,10 @@ class StimulusState {
     std::uint64_t frameNumber_ = 0;
     std::uint64_t successfulFrames_ = 0;
     std::uint64_t droppedDiagnosticEvents_ = 0;
-    std::deque<DiagnosticRecord> diagnosticEvents_;
+    // Frame history may be truncated by load; compact input evidence is retained
+    // separately so continuous rendering cannot evict press/release records.
+    std::deque<DiagnosticRecord> criticalDiagnosticEvents_;
+    std::deque<DiagnosticRecord> frameDiagnosticEvents_;
 };
 
 class PresentationBackend {
@@ -167,7 +181,7 @@ class PresentationBackend {
 
 class FrameCoordinator {
   public:
-    explicit FrameCoordinator(std::uint32_t frameSlotCount);
+    explicit FrameCoordinator(std::uint32_t frameSlotCount = kFrameSlotCount);
     PresentOutcome draw(PresentationBackend& backend, StimulusState& state);
     std::uint32_t currentFrameSlot() const { return currentFrameSlot_; }
 

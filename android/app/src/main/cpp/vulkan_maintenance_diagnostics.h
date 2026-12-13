@@ -59,4 +59,12 @@ class VulkanMaintenanceDiagnostics final {
     std::atomic<Variant> variant_{Variant::Unavailable};
 };
 
+constexpr VulkanMaintenanceDiagnostics::Variant selectMaintenanceVariant(
+    bool khrVariantAvailable, bool extVariantAvailable, bool featureSupported) noexcept {
+    if (!featureSupported) return VulkanMaintenanceDiagnostics::Variant::Unavailable;
+    if (khrVariantAvailable) return VulkanMaintenanceDiagnostics::Variant::Khr;
+    if (extVariantAvailable) return VulkanMaintenanceDiagnostics::Variant::Ext;
+    return VulkanMaintenanceDiagnostics::Variant::Unavailable;
+}
+
 }  // namespace screen_latency

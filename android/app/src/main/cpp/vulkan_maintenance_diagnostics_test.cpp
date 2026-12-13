@@ -41,6 +41,19 @@ void testPublishedValues() {
     assert(isConsistentSnapshot(snapshot));
 }
 
+void testKhrAndExtVariantSelection() {
+    assert(selectMaintenanceVariant(true, false, true) ==
+           VulkanMaintenanceDiagnostics::Variant::Khr);
+    assert(selectMaintenanceVariant(false, true, true) ==
+           VulkanMaintenanceDiagnostics::Variant::Ext);
+    assert(selectMaintenanceVariant(true, true, true) ==
+           VulkanMaintenanceDiagnostics::Variant::Khr);
+    assert(selectMaintenanceVariant(false, false, true) ==
+           VulkanMaintenanceDiagnostics::Variant::Unavailable);
+    assert(selectMaintenanceVariant(true, true, false) ==
+           VulkanMaintenanceDiagnostics::Variant::Unavailable);
+}
+
 void testConcurrentPublication() {
     VulkanMaintenanceDiagnostics diagnostics;
     std::atomic<bool> started{false};
@@ -81,5 +94,6 @@ void testConcurrentPublication() {
 
 int main() {
     testPublishedValues();
+    testKhrAndExtVariantSelection();
     testConcurrentPublication();
 }

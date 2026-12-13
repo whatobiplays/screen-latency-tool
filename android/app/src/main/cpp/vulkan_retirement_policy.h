@@ -24,4 +24,44 @@ constexpr bool permitsDeviceResourceRetirement(DeviceIdleDisposition disposition
     return disposition != DeviceIdleDisposition::UnconfirmedFailure;
 }
 
+enum class AcquiredImageRecoveryPath {
+    PresentBlackFallback,
+    ReleaseWithoutPresent,
+    RetainAndFail,
+};
+
+enum class SwapchainRecreationPath {
+    PresentFenceRetirement,
+    CoreDeferredRetirement,
+    SurfaceReplacement,
+};
+
+constexpr SwapchainRecreationPath chooseSwapchainRecreationPath(
+    bool maintenancePresentFencesAvailable, bool presentResultUncertain,
+    std::uint32_t retiredGenerationCount) noexcept {
+    if (presentResultUncertain || retiredGenerationCount >= 1) {
+        return SwapchainRecreationPath::SurfaceReplacement;
+    }
+    return maintenancePresentFencesAvailable
+               ? SwapchainRecreationPath::PresentFenceRetirement
+               : SwapchainRecreationPath::CoreDeferredRetirement;
+}
+
+constexpr bool coreDeferredRetirementProven(std::uint32_t firstPresentedImage,
+                                            std::uint32_t acquiredImage,
+                                            std::uint32_t noImage) noexcept {
+    return firstPresentedImage != noImage && firstPresentedImage == acquiredImage;
+}
+
+constexpr AcquiredImageRecoveryPath chooseAcquiredImageRecoveryPath(
+    bool blackFallbackRecorded, bool blackFallbackSubmitted,
+    bool maintenanceReleaseSupported) noexcept {
+    if (blackFallbackRecorded && blackFallbackSubmitted) {
+        return AcquiredImageRecoveryPath::PresentBlackFallback;
+    }
+    return maintenanceReleaseSupported
+               ? AcquiredImageRecoveryPath::ReleaseWithoutPresent
+               : AcquiredImageRecoveryPath::RetainAndFail;
+}
+
 }  // namespace screen_latency

@@ -50,6 +50,13 @@ interface EngineeringCaptureListener {
     fun onFinished(result: Result<EngineeringCaptureRunResult>)
 }
 
+/** Validated USB identity carried into one native stimulus attempt. */
+data class NativeStimulusPreflight(
+    val fixtureSerial: String,
+    val fixtureLifecycleGeneration: Long,
+    val usbSessionGeneration: Long,
+)
+
 /** Android 11+ adapter for permission, descriptor validation, vendor transport, and diagnostics. */
 class AndroidUsbVendorProbe(
     context: Context,
@@ -72,7 +79,16 @@ class AndroidUsbVendorProbe(
     private var selectedIdentity: ValidatedFixture? = null
     private var activeSession: EngineeringUsbSession? = null
     private var activeGamepadSequence: Long? = null
+    private var fixtureLifecycleGeneration = 0L
+    private var nativeStimulusLease: NativeStimulusLease? = null
     private var closed = false
+
+    private data class NativeStimulusLease(
+        val attemptGeneration: Long,
+        val preflight: NativeStimulusPreflight,
+        val invalidateNative: (Long) -> Unit,
+        var lifecycleInvalidated: Boolean = false,
+    )
 
     private val permissionReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
@@ -146,6 +162,7 @@ class AndroidUsbVendorProbe(
         }
         val discovery = coordinator.discover()
         if (discovery is ProbeDiscovery.Ready) {
+            invalidateNativeStimulusLifecycle()
             synchronized(stateLock) {
                 if (!closed && coordinator.isCurrentCandidate(discovery.candidate)) {
                     selectedCandidate = discovery.candidate
@@ -162,6 +179,7 @@ class AndroidUsbVendorProbe(
             dispatch { callback(ProbeConnectResult.Stale) }
             return
         }
+        invalidateNativeStimulusLifecycle()
         synchronized(stateLock) {
             if (closed) {
                 dispatch { callback(ProbeConnectResult.Stale) }
@@ -286,16 +304,24 @@ class AndroidUsbVendorProbe(
         }
     }
 
-    /** Runs the native-rendered pulse without using the Kotlin diagnostic matcher. */
+    /** Runs the pulse with native stimulus ownership and a diagnostic matcher sidecar. */
     fun runNativeStimulusPulse(
         durationMs: Int,
-        beforeFirstBulkOut: () -> Unit,
+        attemptGeneration: Long,
+        armNativeAttempt: (NativeStimulusPreflight) -> Boolean,
         onSequenceAcceptedImmediately: (Long) -> Unit,
+        onFixtureLifecycleInvalidated: (Long) -> Unit,
         listener: EngineeringPulseListener,
     ) {
-        val session = synchronized(stateLock) { activeSession }
+        val (session, lifecycleAtStart) = synchronized(stateLock) {
+            activeSession to fixtureLifecycleGeneration
+        }
         if (session == null) {
             dispatch { listener.onFinished(Result.success(PulseRunResult.Invalidated)) }
+            return
+        }
+        if (attemptGeneration <= 0L) {
+            dispatch { listener.onFinished(Result.failure(IllegalArgumentException("Attempt generation must be positive"))) }
             return
         }
         try {
@@ -303,10 +329,62 @@ class AndroidUsbVendorProbe(
                 val result = runCatching {
                     session.runEngineeringPulse(
                         durationMs = durationMs,
-                        onBeforeFirstPulseOut = beforeFirstBulkOut,
+                        onValidatedSessionBeforeFirstPulseOut = { information ->
+                            if (!information.usbSessionValid || information.usbSessionGeneration == 0L) {
+                                throw IllegalStateException("Firmware did not provide a valid USB session generation")
+                            }
+                            val preflight = NativeStimulusPreflight(
+                                fixtureSerial = session.identity.serial,
+                                fixtureLifecycleGeneration = lifecycleAtStart,
+                                usbSessionGeneration = information.usbSessionGeneration,
+                            )
+                            synchronized(stateLock) {
+                                if (closed || activeSession !== session ||
+                                    fixtureLifecycleGeneration != lifecycleAtStart ||
+                                    nativeStimulusLease != null
+                                ) {
+                                    throw IllegalStateException("USB fixture lifecycle changed before stimulus arm")
+                                }
+                                gamepadEventMatcher.arm(SystemClock.uptimeMillis())
+                                activeGamepadSequence = null
+                                if (!armNativeAttempt(preflight)) {
+                                    gamepadEventMatcher.reset()
+                                    throw IllegalStateException("Native renderer was not ready before the first pulse OUT")
+                                }
+                                nativeStimulusLease = NativeStimulusLease(
+                                    attemptGeneration = attemptGeneration,
+                                    preflight = preflight,
+                                    invalidateNative = onFixtureLifecycleInvalidated,
+                                )
+                            }
+                        },
                         onSequenceAccepted = { sequence ->
-                            onSequenceAcceptedImmediately(sequence)
-                            dispatch { listener.onSequenceAccepted(sequence) }
+                            val accepted = synchronized(stateLock) {
+                                val lease = nativeStimulusLease
+                                if (closed || activeSession !== session || lease == null ||
+                                    lease.attemptGeneration != attemptGeneration ||
+                                    lease.lifecycleInvalidated ||
+                                    fixtureLifecycleGeneration != lifecycleAtStart
+                                ) {
+                                    false
+                                } else {
+                                    gamepadEventMatcher.begin(sequence)
+                                    activeGamepadSequence = sequence
+                                    true
+                                }
+                            }
+                            if (accepted) {
+                                onSequenceAcceptedImmediately(sequence)
+                                dispatch {
+                                    val stillActive = synchronized(stateLock) {
+                                        nativeStimulusLease?.let {
+                                            it.attemptGeneration == attemptGeneration &&
+                                                !it.lifecycleInvalidated
+                                        } == true
+                                    }
+                                    if (stillActive) listener.onSequenceAccepted(sequence)
+                                }
+                            }
                         },
                         onProgress = { update, information ->
                             dispatch { listener.onProgress(update, information) }
@@ -320,6 +398,21 @@ class AndroidUsbVendorProbe(
             }
         } catch (failure: Exception) {
             dispatch { listener.onFinished(Result.failure(failure)) }
+        }
+    }
+
+    /** Ends diagnostic correlation after the native attempt seals or becomes invalid. */
+    fun finishNativeStimulusAttempt(attemptGeneration: Long): GamepadEventResult? {
+        return synchronized(stateLock) {
+            val lease = nativeStimulusLease?.takeIf { it.attemptGeneration == attemptGeneration }
+                ?: return null
+            val diagnostic = activeGamepadSequence?.let { sequence ->
+                gamepadEventMatcher.finish(sequence)
+            }
+            activeGamepadSequence = null
+            gamepadEventMatcher.reset()
+            nativeStimulusLease = null
+            diagnostic
         }
     }
 
@@ -597,6 +690,7 @@ class AndroidUsbVendorProbe(
 
     /** Cancels a pending permission request or pulse and releases any active vendor claim. */
     fun cancel() {
+        invalidateNativeStimulusLifecycle()
         val pending = synchronized(stateLock) {
             selectedCandidate = null
             selectedIdentity = null
@@ -664,6 +758,7 @@ class AndroidUsbVendorProbe(
                     ProbeConnectResult.Rejected(failure.message ?: "USB connection failed")
                 }
                 if (result is ProbeConnectResult.Connected) {
+                    invalidateNativeStimulusLifecycle()
                     val accepted = synchronized(stateLock) {
                         if (closed || result.session.isClosed) {
                             false
@@ -687,7 +782,18 @@ class AndroidUsbVendorProbe(
         }
     }
 
+    private fun invalidateNativeStimulusLifecycle() {
+        val lease = synchronized(stateLock) {
+            fixtureLifecycleGeneration += 1
+            nativeStimulusLease?.takeUnless { it.lifecycleInvalidated }?.also {
+                it.lifecycleInvalidated = true
+            }
+        }
+        lease?.invalidateNative?.invoke(lease.attemptGeneration)
+    }
+
     private fun invalidateForReenumeration(attached: Boolean) {
+        invalidateNativeStimulusLifecycle()
         val pending = synchronized(stateLock) {
             selectedCandidate = null
             selectedIdentity = null
