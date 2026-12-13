@@ -62,7 +62,7 @@ jobs:
             emulator
             system-images;android-36;google_apis;x86_64
       - name: Run Android and JVM tests and build the app
-        run: ./android/gradlew -p android test assembleDebug assembleRelease
+        run: ./android/gradlew -p android test assembleDebug assembleRelease --info --stacktrace
       - name: Enable KVM group permissions
         run: |
           echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
@@ -79,6 +79,7 @@ jobs:
             --device pixel_2 \
             --force
       - name: Boot the API 36 emulator
+        id: boot-emulator
         env:
           ANDROID_AVD_HOME: ${{ runner.temp }}/screen-latency-tool-avd
         run: |
@@ -93,9 +94,9 @@ jobs:
             echo "API 36 emulator hardware acceleration is unavailable to this runner."
             exit 1
           fi
-          "${emulator_path}" -avd screen-latency-api36 -no-window -no-audio -no-boot-anim \
+          nohup setsid "${emulator_path}" -avd screen-latency-api36 -no-window -no-audio -no-boot-anim \
             -gpu swiftshader_indirect -no-snapshot -wipe-data \
-            2>&1 | tee "${emulator_log}" >/dev/null &
+            > "${emulator_log}" 2>&1 </dev/null &
           if timeout 300 bash -c '
             set -e
             adb wait-for-device
@@ -122,5 +123,40 @@ jobs:
             adb devices -l || true
             exit 1
           fi
+          mapfile -t matching_serials < <(
+            while read -r candidate state _; do
+              if [[ "${candidate}" =~ ^emulator-[0-9]+$ && "${state}" == "device" ]]; then
+                avd_name="$(timeout 10 adb -s "${candidate}" emu avd name 2>/dev/null | sed -n '1{s/\r$//;p;}')"
+                if [ "${avd_name}" = "screen-latency-api36" ]; then
+                  printf '%s\n' "${candidate}"
+                fi
+              fi
+            done < <(adb devices)
+          )
+          if [ "${#matching_serials[@]}" -ne 1 ]; then
+            echo "Expected exactly one ready screen-latency-api36 emulator; found ${#matching_serials[@]}."
+            exit 1
+          fi
+          echo "serial=${matching_serials[0]}" >> "${GITHUB_OUTPUT}"
       - name: Run the bounded GameActivity and Vulkan integration smoke
-        run: ./android/gradlew -p android connectedSoftwareSmokeAndroidTest
+        env:
+          ANDROID_SERIAL: ${{ steps.boot-emulator.outputs.serial }}
+        run: ./android/gradlew -p android connectedSoftwareSmokeAndroidTest --info --stacktrace
+      - name: Capture API 36 smoke diagnostics
+        if: always()
+        continue-on-error: true
+        timeout-minutes: 3
+        env:
+          ANDROID_SERIAL: ${{ steps.boot-emulator.outputs.serial }}
+        run: python3 .github/scripts/capture_android_smoke_diagnostics.py
+      - name: Upload API 36 smoke diagnostics
+        if: always()
+        continue-on-error: true
+        timeout-minutes: 5
+        uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f # v7.0.0
+        with:
+          name: api36-gameactivity-vulkan-diagnostics-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/screen-latency-tool-diagnostics
+          if-no-files-found: warn
+          retention-days: 7
+          compression-level: 6
