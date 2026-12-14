@@ -2,6 +2,7 @@
 
 #include <sstream>
 #include <stdexcept>
+#include <time.h>
 
 namespace screen_latency {
 namespace {
@@ -18,6 +19,12 @@ bool isUsableAcquire(PresentOutcome outcome) {
 }
 
 }  // namespace
+
+std::int64_t monotonicUptimeNanos() {
+    timespec now{};
+    if (clock_gettime(CLOCK_MONOTONIC, &now) != 0) return 0;
+    return static_cast<std::int64_t>(now.tv_sec) * 1'000'000'000 + now.tv_nsec;
+}
 
 bool gameActivityEventTimeToUptimeNanos(std::int64_t eventTimeNs,
                                         std::int64_t currentUptimeNs,
@@ -268,12 +275,15 @@ bool StimulusState::closeInputIngressAfterDrain(std::uint64_t generation) {
     return phase_ == AttemptPhase::Sealed;
 }
 
-void StimulusState::invalidate(AttemptFailure failure) {
+void StimulusState::invalidate(AttemptFailure failure,
+                               const LifecycleInvalidationContext& context) {
     std::lock_guard<std::mutex> guard(mutex_);
-    invalidateLocked(failure == AttemptFailure::None ? AttemptFailure::UsbFailed : failure);
+    invalidateLocked(failure == AttemptFailure::None ? AttemptFailure::UsbFailed : failure,
+                     context);
 }
 
-bool StimulusState::invalidate(std::uint64_t generation, AttemptFailure failure) {
+bool StimulusState::invalidate(std::uint64_t generation, AttemptFailure failure,
+                               const LifecycleInvalidationContext& context) {
     std::lock_guard<std::mutex> guard(mutex_);
     if (generation == 0 || generation != generation_ ||
         (!isAttemptOpenLocked() && phase_ != AttemptPhase::Sealed)) {
@@ -283,20 +293,23 @@ bool StimulusState::invalidate(std::uint64_t generation, AttemptFailure failure)
                                       ? AttemptFailure::LifecycleChanged
                                       : failure;
     if (phase_ == AttemptPhase::Sealed) {
+        if (reason == AttemptFailure::LifecycleChanged) {
+            recordLifecycleInvalidationLocked(context);
+        }
         phase_ = AttemptPhase::Invalid;
         failure_ = reason;
         inputIngressOpen_ = false;
         blackBaselinePresented_ = false;
         updateSummaryTerminalLocked();
     } else {
-        invalidateLocked(reason);
+        invalidateLocked(reason, context);
     }
     return true;
 }
 
-void StimulusState::lifecycleChanged() {
+void StimulusState::lifecycleChanged(const LifecycleInvalidationContext& context) {
     std::lock_guard<std::mutex> guard(mutex_);
-    invalidateLocked(AttemptFailure::LifecycleChanged);
+    invalidateLocked(AttemptFailure::LifecycleChanged, context);
     pendingInputReadinessGeneration_ = 0;
     acknowledgedReadinessGeneration_ = 0;
     blackBaselinePresented_ = false;
@@ -333,13 +346,16 @@ FrameSample StimulusState::sampleForFrame(std::int64_t sampledAtUptimeNs) {
 
 void StimulusState::noteFrameResult(const FrameSample& sample,
                                     std::int64_t submissionCallUptimeNs,
-                                    bool submitted, PresentOutcome presentation) {
+                                    bool submitted, PresentOutcome presentation,
+                                    const LifecycleInvalidationContext& context) {
     std::lock_guard<std::mutex> guard(mutex_);
     if (sample.attemptGeneration != 0 && sample.attemptGeneration == generation_) {
         appendFrameDiagnosticLocked(sample, submissionCallUptimeNs, submitted, presentation);
     }
     if (!submitted || presentation != PresentOutcome::Success) {
-        if (isAttemptOpenLocked()) invalidateLocked(AttemptFailure::LifecycleChanged);
+        if (isAttemptOpenLocked()) {
+            invalidateLocked(AttemptFailure::LifecycleChanged, context);
+        }
         return;
     }
     if (sample.attemptGeneration == 0) {
@@ -466,13 +482,30 @@ bool StimulusState::readyForInputDrainLocked() const {
            downSeen_ && upSeen_ && whitePresented_ && blackPresentedAfterWhite_;
 }
 
-void StimulusState::invalidateLocked(AttemptFailure failure) {
+void StimulusState::invalidateLocked(AttemptFailure failure,
+                                     const LifecycleInvalidationContext& context) {
     if (!isAttemptOpenLocked()) return;
+    if (failure == AttemptFailure::LifecycleChanged) {
+        recordLifecycleInvalidationLocked(context);
+    }
     phase_ = AttemptPhase::Invalid;
     failure_ = failure;
     inputIngressOpen_ = false;
     blackBaselinePresented_ = false;
     updateSummaryTerminalLocked();
+}
+
+void StimulusState::recordLifecycleInvalidationLocked(
+    const LifecycleInvalidationContext& context) {
+    auto& first = currentAttemptSummary_.firstLifecycleInvalidation;
+    if (first.present || currentAttemptSummary_.generation == 0) return;
+    first.present = true;
+    first.origin = context.origin;
+    first.uptimeNs = context.uptimeNs > 0 ? context.uptimeNs : monotonicUptimeNanos();
+    first.attemptGeneration = generation_;
+    first.swapchainGeneration = context.swapchainGeneration;
+    first.hasVulkanResult = context.hasVulkanResult;
+    first.vulkanResult = context.vulkanResult;
 }
 
 void StimulusState::trySealLocked() {
@@ -603,6 +636,21 @@ void StimulusState::appendSummaryLocked(std::ostringstream& output,
            << " phase=" << phaseName(summary.phase)
            << " failure=" << failureName(summary.failure)
            << " terminal=" << (summary.terminal ? "true" : "false") << '\n';
+    const auto& invalidation = summary.firstLifecycleInvalidation;
+    if (invalidation.present) {
+        output << "summary_first_lifecycle_invalidation origin="
+               << lifecycleInvalidationOriginName(invalidation.origin)
+               << " uptime_ns=" << invalidation.uptimeNs
+               << " attempt_generation=" << invalidation.attemptGeneration
+               << " swapchain_generation=" << invalidation.swapchainGeneration
+               << " vulkan_result=";
+        if (invalidation.hasVulkanResult) {
+            output << invalidation.vulkanResult;
+        } else {
+            output << "none";
+        }
+        output << '\n';
+    }
     if (summary.hasAcceptedDown) {
         const DiagnosticRecord& event = summary.acceptedDown;
         output << "summary_input_down event_uptime_ns=" << event.eventTimeUptimeNs
@@ -663,44 +711,80 @@ FrameCoordinator::FrameCoordinator(std::uint32_t frameSlotCount) : frameSlotCoun
 }
 
 PresentOutcome FrameCoordinator::draw(PresentationBackend& backend, StimulusState& state) {
-    if (!backend.waitForFrameSlot(currentFrameSlot_)) {
-        state.lifecycleChanged();
+    const auto invalidationContext = [&backend](LifecycleInvalidationOrigin origin,
+                                                const PresentationOperationResult& result) {
+        return LifecycleInvalidationContext{
+            origin,
+            screen_latency::monotonicUptimeNanos(),
+            backend.swapchainGeneration(),
+            result.hasVulkanResult,
+            result.vulkanResult,
+        };
+    };
+
+    const PresentationOperationResult waited = backend.waitForFrameSlot(currentFrameSlot_);
+    if (waited.outcome != PresentOutcome::Success) {
+        state.lifecycleChanged(
+            invalidationContext(LifecycleInvalidationOrigin::FrameSlotWait, waited));
         return PresentOutcome::Error;
     }
 
     std::uint32_t imageIndex = 0;
-    const PresentOutcome acquired = backend.acquire(currentFrameSlot_, &imageIndex);
-    if (!isUsableAcquire(acquired)) {
-        if (acquired == PresentOutcome::SurfaceLost || acquired == PresentOutcome::OutOfDate ||
-            acquired == PresentOutcome::Error) {
-            state.lifecycleChanged();
+    const PresentationOperationResult acquired = backend.acquire(currentFrameSlot_, &imageIndex);
+    if (!isUsableAcquire(acquired.outcome)) {
+        if (acquired.outcome == PresentOutcome::SurfaceLost ||
+            acquired.outcome == PresentOutcome::OutOfDate ||
+            acquired.outcome == PresentOutcome::Error) {
+            state.lifecycleChanged(
+                invalidationContext(LifecycleInvalidationOrigin::VulkanAcquire, acquired));
         }
-        return acquired;
+        return acquired.outcome;
     }
 
-    const bool acquireNeedsRecreation = acquired == PresentOutcome::Suboptimal;
-    if (acquireNeedsRecreation) state.lifecycleChanged();
+    const bool acquireNeedsRecreation = acquired.outcome == PresentOutcome::Suboptimal;
+    if (acquireNeedsRecreation) {
+        state.lifecycleChanged(
+            invalidationContext(LifecycleInvalidationOrigin::VulkanAcquire, acquired));
+    }
     const FrameSample sample = state.sampleForFrame(backend.monotonicUptimeNanos());
-    if (!backend.record(currentFrameSlot_, imageIndex, sample.color)) {
-        state.noteFrameResult(sample, 0, false, PresentOutcome::Error);
-        state.lifecycleChanged();
+    const PresentationOperationResult recorded =
+        backend.record(currentFrameSlot_, imageIndex, sample.color);
+    if (recorded.outcome != PresentOutcome::Success) {
+        const LifecycleInvalidationContext context =
+            invalidationContext(LifecycleInvalidationOrigin::VulkanRender, recorded);
+        state.noteFrameResult(
+            sample, 0, false, PresentOutcome::Error, context);
+        state.lifecycleChanged(context);
         backend.retireAfterRecordFailure(currentFrameSlot_, imageIndex);
         return PresentOutcome::Error;
     }
     const std::int64_t submissionCallUptimeNs = backend.monotonicUptimeNanos();
-    if (!backend.submit(currentFrameSlot_, imageIndex)) {
-        state.noteFrameResult(sample, submissionCallUptimeNs, false, PresentOutcome::Error);
-        state.lifecycleChanged();
+    const PresentationOperationResult submitted =
+        backend.submit(currentFrameSlot_, imageIndex);
+    if (submitted.outcome != PresentOutcome::Success) {
+        const LifecycleInvalidationContext context =
+            invalidationContext(LifecycleInvalidationOrigin::VulkanSubmit, submitted);
+        state.noteFrameResult(
+            sample, submissionCallUptimeNs, false, PresentOutcome::Error, context);
+        state.lifecycleChanged(context);
         backend.retireAfterSubmitFailure(currentFrameSlot_, imageIndex);
         return PresentOutcome::Error;
     }
-    const PresentOutcome presented = backend.present(currentFrameSlot_, imageIndex);
-    state.noteFrameResult(sample, submissionCallUptimeNs, true, presented);
-    if (presented != PresentOutcome::Success) state.lifecycleChanged();
+    const PresentationOperationResult presented =
+        backend.present(currentFrameSlot_, imageIndex);
+    if (presented.outcome == PresentOutcome::Success) {
+        state.noteFrameResult(sample, submissionCallUptimeNs, true, presented.outcome);
+    } else {
+        const LifecycleInvalidationContext context =
+            invalidationContext(LifecycleInvalidationOrigin::VulkanPresent, presented);
+        state.noteFrameResult(
+            sample, submissionCallUptimeNs, true, presented.outcome, context);
+        state.lifecycleChanged(context);
+    }
     currentFrameSlot_ = (currentFrameSlot_ + 1) % frameSlotCount_;
-    return acquireNeedsRecreation && presented == PresentOutcome::Success
+    return acquireNeedsRecreation && presented.outcome == PresentOutcome::Success
                ? PresentOutcome::Suboptimal
-               : presented;
+               : presented.outcome;
 }
 
 const char* phaseName(AttemptPhase phase) {
@@ -729,6 +813,37 @@ const char* failureName(AttemptFailure failure) {
         case AttemptFailure::MissingBlackPresentation: return "missing-black-presentation";
         case AttemptFailure::ReconciliationTimedOut: return "reconciliation-timed-out";
         case AttemptFailure::InputDrainBeforeReady: return "input-drain-before-ready";
+    }
+    return "unknown";
+}
+
+const char* lifecycleInvalidationOriginName(LifecycleInvalidationOrigin origin) {
+    switch (origin) {
+        case LifecycleInvalidationOrigin::Unspecified: return "unspecified";
+        case LifecycleInvalidationOrigin::AndroidInitWindowFailure:
+            return "android-init-window-failure";
+        case LifecycleInvalidationOrigin::AndroidTermWindow: return "android-term-window";
+        case LifecycleInvalidationOrigin::AndroidWindowResized: return "android-window-resized";
+        case LifecycleInvalidationOrigin::AndroidContentRectChanged:
+            return "android-content-rect-changed";
+        case LifecycleInvalidationOrigin::AndroidConfigChanged: return "android-config-changed";
+        case LifecycleInvalidationOrigin::AndroidPause: return "android-pause";
+        case LifecycleInvalidationOrigin::AndroidStop: return "android-stop";
+        case LifecycleInvalidationOrigin::AndroidLostFocus: return "android-lost-focus";
+        case LifecycleInvalidationOrigin::NativeRuntimeExit: return "native-runtime-exit";
+        case LifecycleInvalidationOrigin::ExplicitJniInvalidation:
+            return "explicit-jni-invalidation";
+        case LifecycleInvalidationOrigin::ExplicitJniGenerationInvalidation:
+            return "explicit-jni-generation-invalidation";
+        case LifecycleInvalidationOrigin::SurfaceRecreationRequested:
+            return "surface-recreation-requested";
+        case LifecycleInvalidationOrigin::SurfaceRecreationFailed:
+            return "surface-recreation-failed";
+        case LifecycleInvalidationOrigin::FrameSlotWait: return "frame-slot-wait";
+        case LifecycleInvalidationOrigin::VulkanAcquire: return "vulkan-acquire";
+        case LifecycleInvalidationOrigin::VulkanRender: return "vulkan-render";
+        case LifecycleInvalidationOrigin::VulkanSubmit: return "vulkan-submit";
+        case LifecycleInvalidationOrigin::VulkanPresent: return "vulkan-present";
     }
     return "unknown";
 }

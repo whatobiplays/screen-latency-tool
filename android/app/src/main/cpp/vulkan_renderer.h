@@ -39,17 +39,22 @@ class VulkanRenderer final : public PresentationBackend {
     std::string lastRetirementPath() const;
     std::string configurationDiagnostics() const;
 
-    bool waitForFrameSlot(std::uint32_t frameSlot) override;
-    PresentOutcome acquire(std::uint32_t frameSlot, std::uint32_t* imageIndex) override;
-    bool record(std::uint32_t frameSlot, std::uint32_t imageIndex,
-                StimulusColor color) override;
+    PresentationOperationResult waitForFrameSlot(std::uint32_t frameSlot) override;
+    PresentationOperationResult acquire(std::uint32_t frameSlot,
+                                        std::uint32_t* imageIndex) override;
+    PresentationOperationResult record(std::uint32_t frameSlot, std::uint32_t imageIndex,
+                                       StimulusColor color) override;
     void retireAfterRecordFailure(std::uint32_t frameSlot,
                                   std::uint32_t imageIndex) override;
-    bool submit(std::uint32_t frameSlot, std::uint32_t imageIndex) override;
+    PresentationOperationResult submit(std::uint32_t frameSlot,
+                                       std::uint32_t imageIndex) override;
     void retireAfterSubmitFailure(std::uint32_t frameSlot,
                                   std::uint32_t imageIndex) override;
-    PresentOutcome present(std::uint32_t frameSlot, std::uint32_t imageIndex) override;
+    PresentationOperationResult present(std::uint32_t frameSlot,
+                                        std::uint32_t imageIndex) override;
     std::int64_t monotonicUptimeNanos() const override;
+    // Returns zero when no swapchain is active.
+    std::uint64_t swapchainGeneration() const override;
 
   private:
     struct SwapchainResources;
@@ -72,7 +77,8 @@ class VulkanRenderer final : public PresentationBackend {
     bool createSwapchainResources(SwapchainResources* resources);
     void destroySwapchainResources(SwapchainResources* resources);
     void setRetirementPath(const char* path);
-    bool waitForPresentFence(SwapchainResources& swapchain, std::uint32_t imageIndex);
+    bool waitForPresentFence(SwapchainResources& swapchain, std::uint32_t imageIndex,
+                             VkResult* result = nullptr, bool* hasResult = nullptr);
     bool waitForSwapchainRetirement(std::uint64_t generation);
     bool releaseAcquiredImage(std::uint32_t frameSlot, std::uint32_t imageIndex);
     bool waitForDeviceIdleForRetirement(const char* operation,
@@ -85,6 +91,7 @@ class VulkanRenderer final : public PresentationBackend {
     bool teardownSurface(bool terminalTeardown);
     void destroyDeviceResources();
     bool chooseMaintenanceExtension();
+    void publishActiveSwapchainGeneration();
 
     StimulusState& stimulusState_;
     ANativeWindow* window_ = nullptr;
@@ -120,6 +127,8 @@ class VulkanRenderer final : public PresentationBackend {
     bool acquiredImageResourcesRetained_ = false;
     VulkanMaintenanceDiagnostics maintenanceDiagnostics_;
     std::uint64_t nextSwapchainGeneration_ = 0;
+    // JNI may read this on the UI thread while GameActivity owns swapchain resources.
+    std::atomic<std::uint64_t> activeSwapchainGeneration_{0};
     mutable std::mutex configurationMutex_;
     std::string configurationDiagnostics_ = "swapchain=not-created";
     std::string terminalFailureReason_ = "none";

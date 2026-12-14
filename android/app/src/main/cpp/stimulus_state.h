@@ -31,6 +31,48 @@ enum class AttemptFailure {
 enum class KeyAction { Down, Up, Other };
 enum class PresentOutcome { Success, Suboptimal, OutOfDate, SurfaceLost, Error };
 
+// Identifies the production boundary that invalidated an active measurement.
+enum class LifecycleInvalidationOrigin {
+    Unspecified,
+    AndroidInitWindowFailure,
+    AndroidTermWindow,
+    AndroidWindowResized,
+    AndroidContentRectChanged,
+    AndroidConfigChanged,
+    AndroidPause,
+    AndroidStop,
+    AndroidLostFocus,
+    NativeRuntimeExit,
+    ExplicitJniInvalidation,
+    ExplicitJniGenerationInvalidation,
+    SurfaceRecreationRequested,
+    SurfaceRecreationFailed,
+    FrameSlotWait,
+    VulkanAcquire,
+    VulkanRender,
+    VulkanSubmit,
+    VulkanPresent,
+};
+
+// Timestamps use the same monotonic nanosecond clock as GameActivity input.
+struct LifecycleInvalidationContext {
+    LifecycleInvalidationOrigin origin = LifecycleInvalidationOrigin::Unspecified;
+    std::int64_t uptimeNs = 0;
+    std::uint64_t swapchainGeneration = 0;
+    bool hasVulkanResult = false;
+    std::int32_t vulkanResult = 0;
+};
+
+// The coordinator records the failed stage with its Vulkan result when available.
+struct PresentationOperationResult {
+    PresentOutcome outcome = PresentOutcome::Success;
+    bool hasVulkanResult = false;
+    std::int32_t vulkanResult = 0;
+};
+
+std::int64_t monotonicUptimeNanos();
+const char* lifecycleInvalidationOriginName(LifecycleInvalidationOrigin origin);
+
 struct NativeKeyEvent {
     std::int64_t eventTimeUptimeNs;
     int action;
@@ -98,16 +140,19 @@ class StimulusState {
     bool finishUsb(std::uint64_t generation, bool succeeded,
                    std::int64_t completedAtUptimeMs);
     bool closeInputIngressAfterDrain(std::uint64_t generation);
-    void invalidate(AttemptFailure failure);
-    bool invalidate(std::uint64_t generation, AttemptFailure failure);
+    void invalidate(AttemptFailure failure,
+                    const LifecycleInvalidationContext& context = {});
+    bool invalidate(std::uint64_t generation, AttemptFailure failure,
+                    const LifecycleInvalidationContext& context = {});
     // Revokes readiness and requires a newly presented black baseline before arming.
-    void lifecycleChanged();
+    void lifecycleChanged(const LifecycleInvalidationContext& context = {});
     void advanceTime(std::int64_t nowUptimeMs);
 
     FrameSample sampleForFrame(std::int64_t sampledAtUptimeNs);
     void noteFrameResult(const FrameSample& sample,
                          std::int64_t submissionCallUptimeNs,
-                         bool submitted, PresentOutcome presentation);
+                         bool submitted, PresentOutcome presentation,
+                         const LifecycleInvalidationContext& context = {});
     AttemptSnapshot snapshot() const;
     std::size_t diagnosticEventCount() const;
     std::string diagnostics() const;
@@ -139,6 +184,16 @@ class StimulusState {
     };
 
     struct AttemptSummary {
+        struct LifecycleInvalidationEvidence {
+            bool present = false;
+            LifecycleInvalidationOrigin origin = LifecycleInvalidationOrigin::Unspecified;
+            std::int64_t uptimeNs = 0;
+            std::uint64_t attemptGeneration = 0;
+            std::uint64_t swapchainGeneration = 0;
+            bool hasVulkanResult = false;
+            std::int32_t vulkanResult = 0;
+        };
+
         std::uint64_t generation = 0;
         std::uint64_t fixtureLifecycleGeneration = 0;
         std::uint64_t usbSessionGeneration = 0;
@@ -156,12 +211,16 @@ class StimulusState {
         DiagnosticRecord rejectedInput{};
         DiagnosticRecord whiteTransitionFrame{};
         DiagnosticRecord blackTransitionFrame{};
+        // Later lifecycle callbacks must not replace the cause that invalidated this attempt.
+        LifecycleInvalidationEvidence firstLifecycleInvalidation{};
         std::string presentationConfiguration;
     };
 
     bool isAttemptOpenLocked() const;
     bool readyForInputDrainLocked() const;
-    void invalidateLocked(AttemptFailure failure);
+    void invalidateLocked(AttemptFailure failure,
+                          const LifecycleInvalidationContext& context = {});
+    void recordLifecycleInvalidationLocked(const LifecycleInvalidationContext& context);
     void trySealLocked();
     StimulusColor colorLocked() const;
     void appendInputDiagnosticLocked(const NativeKeyEvent& event, bool accepted,
@@ -218,17 +277,22 @@ bool drainInputBeforeReadinessAcknowledgement(StimulusState& state,
 class PresentationBackend {
   public:
     virtual ~PresentationBackend() = default;
-    virtual bool waitForFrameSlot(std::uint32_t frameSlot) = 0;
-    virtual PresentOutcome acquire(std::uint32_t frameSlot, std::uint32_t* imageIndex) = 0;
-    virtual bool record(std::uint32_t frameSlot, std::uint32_t imageIndex,
-                        StimulusColor color) = 0;
+    virtual PresentationOperationResult waitForFrameSlot(std::uint32_t frameSlot) = 0;
+    virtual PresentationOperationResult acquire(std::uint32_t frameSlot,
+                                                std::uint32_t* imageIndex) = 0;
+    virtual PresentationOperationResult record(std::uint32_t frameSlot,
+                                               std::uint32_t imageIndex,
+                                               StimulusColor color) = 0;
     virtual void retireAfterRecordFailure(std::uint32_t frameSlot,
                                           std::uint32_t imageIndex) = 0;
-    virtual bool submit(std::uint32_t frameSlot, std::uint32_t imageIndex) = 0;
+    virtual PresentationOperationResult submit(std::uint32_t frameSlot,
+                                               std::uint32_t imageIndex) = 0;
     virtual void retireAfterSubmitFailure(std::uint32_t frameSlot,
                                           std::uint32_t imageIndex) = 0;
-    virtual PresentOutcome present(std::uint32_t frameSlot, std::uint32_t imageIndex) = 0;
+    virtual PresentationOperationResult present(std::uint32_t frameSlot,
+                                                std::uint32_t imageIndex) = 0;
     virtual std::int64_t monotonicUptimeNanos() const = 0;
+    virtual std::uint64_t swapchainGeneration() const = 0;
 };
 
 class FrameCoordinator {

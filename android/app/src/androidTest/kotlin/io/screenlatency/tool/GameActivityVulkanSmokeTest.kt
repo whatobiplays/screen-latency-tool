@@ -262,10 +262,35 @@ class GameActivityVulkanSmokeTest {
     ): Boolean {
         val deadline = SystemClock.uptimeMillis() + WAIT_TIMEOUT_MS
         while (SystemClock.uptimeMillis() < deadline) {
-            if (condition(snapshot(scenario))) return true
+            val current = snapshot(scenario)
+            if (condition(current)) return true
+            if (current.available && current.phase == PHASE_INVALID) {
+                throw AssertionError(
+                    "Unexpected terminal native invalidation before the expected state: " +
+                        terminalInvalidationEvidence(scenario, current),
+                )
+            }
             Thread.sleep(POLL_INTERVAL_MS)
         }
         return false
+    }
+
+    private fun terminalInvalidationEvidence(
+        scenario: ActivityScenario<MainActivity>,
+        current: NativeAttemptSnapshot,
+    ): String {
+        val nativeDiagnostics = runCatching { NativeStimulusBridge.attemptDiagnostics() }
+            .getOrDefault("native_attempt_diagnostics=unavailable")
+        val nativeSummary = runCatching { NativeStimulusBridge.attemptSummary() }
+            .getOrDefault("native_attempt_summary=unavailable")
+        var activityDiagnostics = "activity_diagnostics=unavailable"
+        runCatching {
+            scenario.onActivity { activity ->
+                activityDiagnostics = activity.softwareSmokeDiagnosticsForTest()
+            }
+        }
+        return "snapshot=$current\n$activityDiagnostics\n" +
+            "native_attempt_summary=$nativeSummary\n$nativeDiagnostics"
     }
 
     private fun waitForStableFullscreen(scenario: ActivityScenario<MainActivity>): Boolean {

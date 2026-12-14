@@ -341,45 +341,64 @@ void testReconciliationDeadlineRejectsOverflow() {
 
 class FakeBackend final : public PresentationBackend {
   public:
-    bool waitForFrameSlot(std::uint32_t slot) override {
+    PresentationOperationResult waitForFrameSlot(std::uint32_t slot) override {
         operations.push_back("wait:" + std::to_string(slot));
-        return waitSucceeds;
+        return {waitSucceeds ? PresentOutcome::Success : PresentOutcome::Error,
+                waitHasVulkanResult, waitVulkanResult};
     }
-    PresentOutcome acquire(std::uint32_t slot, std::uint32_t* imageIndex) override {
+    PresentationOperationResult acquire(std::uint32_t slot,
+                                        std::uint32_t* imageIndex) override {
         operations.push_back("acquire:" + std::to_string(slot));
         *imageIndex = nextImage++ % 3;
-        return acquireOutcome;
+        return {acquireOutcome, acquireHasVulkanResult, acquireVulkanResult};
     }
-    bool record(std::uint32_t slot, std::uint32_t imageIndex, StimulusColor color) override {
+    PresentationOperationResult record(std::uint32_t slot, std::uint32_t imageIndex,
+                                       StimulusColor color) override {
         operations.push_back(std::string("record:") + std::to_string(slot) + ":" +
                              std::to_string(imageIndex) + ":" +
                              (color == StimulusColor::White ? "white" : "black"));
-        return recordSucceeds;
+        return {recordSucceeds ? PresentOutcome::Success : PresentOutcome::Error,
+                recordHasVulkanResult, recordVulkanResult};
     }
     void retireAfterRecordFailure(std::uint32_t slot, std::uint32_t imageIndex) override {
         operations.push_back("retire:" + std::to_string(slot) + ":" + std::to_string(imageIndex));
     }
-    bool submit(std::uint32_t slot, std::uint32_t imageIndex) override {
+    PresentationOperationResult submit(std::uint32_t slot,
+                                       std::uint32_t imageIndex) override {
         operations.push_back("submit:" + std::to_string(slot) + ":" + std::to_string(imageIndex));
-        return submitSucceeds;
+        return {submitSucceeds ? PresentOutcome::Success : PresentOutcome::Error,
+                submitHasVulkanResult, submitVulkanResult};
     }
     void retireAfterSubmitFailure(std::uint32_t slot, std::uint32_t imageIndex) override {
         operations.push_back("retire-submit:" + std::to_string(slot) + ":" +
                              std::to_string(imageIndex));
     }
-    PresentOutcome present(std::uint32_t slot, std::uint32_t imageIndex) override {
+    PresentationOperationResult present(std::uint32_t slot,
+                                        std::uint32_t imageIndex) override {
         operations.push_back("present:" + std::to_string(slot) + ":" + std::to_string(imageIndex));
-        return presentOutcome;
+        return {presentOutcome, presentHasVulkanResult, presentVulkanResult};
     }
     std::int64_t monotonicUptimeNanos() const override {
         if (trackClockReads) operations.push_back("clock");
         return ++clockNowNs;
     }
+    std::uint64_t swapchainGeneration() const override { return activeSwapchainGeneration; }
 
     bool waitSucceeds = true;
     bool recordSucceeds = true;
     bool submitSucceeds = true;
+    bool waitHasVulkanResult = false;
+    bool recordHasVulkanResult = false;
+    bool submitHasVulkanResult = false;
+    bool acquireHasVulkanResult = false;
+    bool presentHasVulkanResult = false;
+    std::int32_t waitVulkanResult = 0;
+    std::int32_t recordVulkanResult = 0;
+    std::int32_t submitVulkanResult = 0;
+    std::int32_t acquireVulkanResult = 0;
+    std::int32_t presentVulkanResult = 0;
     bool trackClockReads = false;
+    std::uint64_t activeSwapchainGeneration = 1;
     PresentOutcome acquireOutcome = PresentOutcome::Success;
     PresentOutcome presentOutcome = PresentOutcome::Success;
     std::uint32_t nextImage = 0;
@@ -397,12 +416,23 @@ void testFrameCoordinatorSamplesOnlyAfterAcquireAndNeverOnInput() {
     FrameCoordinator failedFrames(1);
 
     backend.acquireOutcome = PresentOutcome::OutOfDate;
+    backend.acquireHasVulkanResult = true;
+    backend.acquireVulkanResult = -1000001004;
     const std::uint64_t beforeAcquireFailure = failedAttempt.snapshot().successfulFrames;
     assert(failedFrames.draw(backend, failedAttempt) == PresentOutcome::OutOfDate);
     assert(failedAttempt.snapshot().successfulFrames == beforeAcquireFailure);
+    assert(!failedAttempt.inputReadinessAcknowledged(1));
+    assert(!failedAttempt.blackBaselinePresented());
     assert(backend.operations.size() == 2);
     assert(std::find(backend.operations.begin(), backend.operations.end(), "clock") ==
            backend.operations.end());
+    assert(std::find_if(backend.operations.begin(), backend.operations.end(), [](const auto& op) {
+               return op.find("record:") == 0;
+           }) == backend.operations.end());
+    const std::string acquireSummary = failedAttempt.criticalSummary();
+    assert(acquireSummary.find("origin=vulkan-acquire") != std::string::npos);
+    assert(acquireSummary.find("vulkan_result=-1000001004") != std::string::npos);
+    assert(failedAttempt.diagnostics().find("sample_uptime_ns=") == std::string::npos);
 
     StimulusState state;
     presentBaseline(state);
@@ -458,12 +488,21 @@ void testFrameFailuresStopBeforeInvalidEvidenceIsRecorded() {
         FrameCoordinator frames(1);
         FakeBackend backend;
         backend.recordSucceeds = false;
+        backend.recordHasVulkanResult = true;
+        backend.recordVulkanResult = -41;
+        backend.activeSwapchainGeneration = 17;
         assert(frames.draw(backend, state) == PresentOutcome::Error);
         assert(backend.operations[2].find("record:") == 0);
         assert(backend.operations[3].find("retire:") == 0);
         assert(backend.operations.size() == 4);
         assert(state.snapshot().phase == AttemptPhase::Invalid);
         assert(!state.snapshot().whitePresented);
+        assert(!state.inputReadinessAcknowledged(1));
+        assert(!state.blackBaselinePresented());
+        const std::string summary = state.criticalSummary();
+        assert(summary.find("origin=vulkan-render") != std::string::npos);
+        assert(summary.find("attempt_generation=1 swapchain_generation=17 vulkan_result=-41") !=
+               std::string::npos);
     }
     {
         StimulusState state;
@@ -473,11 +512,16 @@ void testFrameFailuresStopBeforeInvalidEvidenceIsRecorded() {
         FrameCoordinator frames(1);
         FakeBackend backend;
         backend.submitSucceeds = false;
+        backend.submitHasVulkanResult = true;
+        backend.submitVulkanResult = -42;
         assert(frames.draw(backend, state) == PresentOutcome::Error);
         assert(backend.operations[3].find("submit:") == 0);
         assert(backend.operations[4].find("retire-submit:") == 0);
         assert(backend.operations.size() == 5);
         assert(state.snapshot().phase == AttemptPhase::Invalid);
+        const std::string summary = state.criticalSummary();
+        assert(summary.find("origin=vulkan-submit") != std::string::npos);
+        assert(summary.find("vulkan_result=-42") != std::string::npos);
     }
     {
         StimulusState state;
@@ -488,9 +532,14 @@ void testFrameFailuresStopBeforeInvalidEvidenceIsRecorded() {
         FrameCoordinator frames(1);
         FakeBackend backend;
         backend.presentOutcome = PresentOutcome::SurfaceLost;
+        backend.presentHasVulkanResult = true;
+        backend.presentVulkanResult = -43;
         assert(frames.draw(backend, state) == PresentOutcome::SurfaceLost);
         assert(state.snapshot().phase == AttemptPhase::Invalid);
         assert(!state.snapshot().whitePresented);
+        const std::string summary = state.criticalSummary();
+        assert(summary.find("origin=vulkan-present") != std::string::npos);
+        assert(summary.find("vulkan_result=-43") != std::string::npos);
     }
 }
 
@@ -501,6 +550,8 @@ void testFrameWaitTimeoutInvalidatesAndRecoversOnLaterPresentation() {
     FrameCoordinator frames(1);
     FakeBackend backend;
     backend.waitSucceeds = false;
+    backend.waitHasVulkanResult = true;
+    backend.waitVulkanResult = -44;
 
     assert(frames.draw(backend, state) == PresentOutcome::Error);
     assert(backend.operations.size() == 1);
@@ -508,6 +559,9 @@ void testFrameWaitTimeoutInvalidatesAndRecoversOnLaterPresentation() {
     assert(state.snapshot().failure == AttemptFailure::LifecycleChanged);
     assert(!state.snapshot().whitePresented);
     assert(!state.blackBaselinePresented());
+    const std::string summary = state.criticalSummary();
+    assert(summary.find("origin=frame-slot-wait") != std::string::npos);
+    assert(summary.find("vulkan_result=-44") != std::string::npos);
 
     backend.waitSucceeds = true;
     backend.operations.clear();
@@ -515,6 +569,58 @@ void testFrameWaitTimeoutInvalidatesAndRecoversOnLaterPresentation() {
     assert(state.blackBaselinePresented());
     assert(!state.snapshot().whitePresented);
     assert(state.snapshot().successfulFrames == 0);
+}
+
+void testFirstLifecycleInvalidationRetainsCauseAndVulkanResult() {
+    {
+        StimulusState state;
+        arm(state);
+        state.lifecycleChanged({LifecycleInvalidationOrigin::AndroidLostFocus,
+                                1'000'001, 17, false, 0});
+        state.lifecycleChanged({LifecycleInvalidationOrigin::VulkanPresent,
+                                1'000'002, 18, true, -43});
+
+        const std::string summary = state.criticalSummary();
+        assert(summary.find("origin=android-lost-focus uptime_ns=1000001") !=
+               std::string::npos);
+        assert(summary.find("attempt_generation=1 swapchain_generation=17 vulkan_result=none") !=
+               std::string::npos);
+        assert(summary.find("origin=vulkan-present") == std::string::npos);
+        assert(summary.find("uptime_ns=1000002") == std::string::npos);
+    }
+    {
+        StimulusState state;
+        arm(state);
+        state.lifecycleChanged({LifecycleInvalidationOrigin::VulkanPresent,
+                                2'000'001, 23, true, -43});
+        state.lifecycleChanged({LifecycleInvalidationOrigin::AndroidPause,
+                                2'000'002, 24, false, 0});
+
+        const std::string summary = state.criticalSummary();
+        assert(summary.find("origin=vulkan-present uptime_ns=2000001") !=
+               std::string::npos);
+        assert(summary.find("attempt_generation=1 swapchain_generation=23 vulkan_result=-43") !=
+               std::string::npos);
+        assert(summary.find("origin=android-pause") == std::string::npos);
+        assert(summary.find("uptime_ns=2000002") == std::string::npos);
+    }
+    {
+        StimulusState state;
+        arm(state);
+        assert(state.invalidate(
+            1, AttemptFailure::LifecycleChanged,
+            {LifecycleInvalidationOrigin::ExplicitJniGenerationInvalidation,
+             3'000'001, 31, false, 0}));
+        state.lifecycleChanged({LifecycleInvalidationOrigin::AndroidStop,
+                                3'000'002, 32, false, 0});
+
+        const std::string summary = state.criticalSummary();
+        assert(summary.find("origin=explicit-jni-generation-invalidation uptime_ns=3000001") !=
+               std::string::npos);
+        assert(summary.find("attempt_generation=1 swapchain_generation=31 vulkan_result=none") !=
+               std::string::npos);
+        assert(summary.find("origin=android-stop") == std::string::npos);
+    }
 }
 
 void testSuboptimalPresentationIsDiagnosticButInvalidatesMeasurement() {
@@ -855,6 +961,7 @@ int main() {
     testFrameCoordinatorSamplesOnlyAfterAcquireAndNeverOnInput();
     testFrameFailuresStopBeforeInvalidEvidenceIsRecorded();
     testFrameWaitTimeoutInvalidatesAndRecoversOnLaterPresentation();
+    testFirstLifecycleInvalidationRetainsCauseAndVulkanResult();
     testSuboptimalPresentationIsDiagnosticButInvalidatesMeasurement();
     testBoundedDiagnosticEvents();
     testCriticalAttemptSummarySurvivesEventOverflowAndRetainsTerminalEvidence();

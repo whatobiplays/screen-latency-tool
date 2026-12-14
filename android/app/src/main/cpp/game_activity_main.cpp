@@ -33,6 +33,11 @@ std::int64_t uptimeNanos() {
     return static_cast<std::int64_t>(now.tv_sec) * 1'000'000'000 + now.tv_nsec;
 }
 
+LifecycleInvalidationContext invalidationContext(
+    const VulkanRenderer& renderer, LifecycleInvalidationOrigin origin) {
+    return {origin, renderer.monotonicUptimeNanos(), renderer.swapchainGeneration(), false, 0};
+}
+
 bool isGamepadSource(int source) {
     constexpr int kSourceGamepad = 0x00000401;
     constexpr int kSourceJoystick = 0x01000010;
@@ -87,7 +92,8 @@ void NativeRuntime::run() {
         drawScheduledFrame();
     }
 
-    stimulusState_.lifecycleChanged();
+    stimulusState_.lifecycleChanged(
+        invalidationContext(renderer_, LifecycleInvalidationOrigin::NativeRuntimeExit));
     renderer_.shutdown();
 }
 
@@ -144,11 +150,15 @@ bool NativeRuntime::requestInputDrain(std::uint64_t generation) {
 }
 
 void NativeRuntime::invalidateAttempt() {
-    stimulusState_.lifecycleChanged();
+    stimulusState_.lifecycleChanged(invalidationContext(
+        renderer_, LifecycleInvalidationOrigin::ExplicitJniInvalidation));
 }
 
 bool NativeRuntime::invalidateAttemptForGeneration(std::uint64_t generation) {
-    return stimulusState_.invalidate(generation, AttemptFailure::LifecycleChanged);
+    return stimulusState_.invalidate(
+        generation, AttemptFailure::LifecycleChanged,
+        invalidationContext(renderer_,
+                            LifecycleInvalidationOrigin::ExplicitJniGenerationInvalidation));
 }
 
 AttemptSnapshot NativeRuntime::attemptSnapshot() {
@@ -249,27 +259,51 @@ void NativeRuntime::handleCommand(std::int32_t command) {
         case APP_CMD_INIT_WINDOW:
             if (!renderer_.onWindowAvailable(app_->window)) {
                 __android_log_print(ANDROID_LOG_ERROR, kLogTag, "Vulkan could not initialize the GameActivity surface");
-                stimulusState_.lifecycleChanged();
+                stimulusState_.lifecycleChanged(invalidationContext(
+                    renderer_, LifecycleInvalidationOrigin::AndroidInitWindowFailure));
             }
             scheduleFrame();
             break;
         case APP_CMD_TERM_WINDOW:
-            stimulusState_.lifecycleChanged();
+            stimulusState_.lifecycleChanged(invalidationContext(
+                renderer_, LifecycleInvalidationOrigin::AndroidTermWindow));
             renderer_.onWindowTerminated();
             framePending_.store(false, std::memory_order_release);
             break;
         case APP_CMD_WINDOW_RESIZED:
+            stimulusState_.lifecycleChanged(invalidationContext(
+                renderer_, LifecycleInvalidationOrigin::AndroidWindowResized));
+            renderer_.requestRecreation();
+            scheduleFrame();
+            break;
         case APP_CMD_CONTENT_RECT_CHANGED:
+            stimulusState_.lifecycleChanged(invalidationContext(
+                renderer_, LifecycleInvalidationOrigin::AndroidContentRectChanged));
+            renderer_.requestRecreation();
+            scheduleFrame();
+            break;
         case APP_CMD_CONFIG_CHANGED:
-            stimulusState_.lifecycleChanged();
+            stimulusState_.lifecycleChanged(invalidationContext(
+                renderer_, LifecycleInvalidationOrigin::AndroidConfigChanged));
             renderer_.requestRecreation();
             scheduleFrame();
             break;
         case APP_CMD_PAUSE:
+            foreground_ = false;
+            stimulusState_.lifecycleChanged(
+                invalidationContext(renderer_, LifecycleInvalidationOrigin::AndroidPause));
+            framePending_.store(false, std::memory_order_release);
+            break;
         case APP_CMD_STOP:
+            foreground_ = false;
+            stimulusState_.lifecycleChanged(
+                invalidationContext(renderer_, LifecycleInvalidationOrigin::AndroidStop));
+            framePending_.store(false, std::memory_order_release);
+            break;
         case APP_CMD_LOST_FOCUS:
             foreground_ = false;
-            stimulusState_.lifecycleChanged();
+            stimulusState_.lifecycleChanged(
+                invalidationContext(renderer_, LifecycleInvalidationOrigin::AndroidLostFocus));
             framePending_.store(false, std::memory_order_release);
             break;
         case APP_CMD_START:
@@ -436,7 +470,8 @@ void NativeRuntime::drawScheduledFrame() {
     if (surfaceRecreationRequestedForTest_.exchange(false, std::memory_order_acq_rel)) {
         renderer_.onWindowTerminated();
         if (!renderer_.onWindowAvailable(app_->window)) {
-            stimulusState_.lifecycleChanged();
+            stimulusState_.lifecycleChanged(invalidationContext(
+                renderer_, LifecycleInvalidationOrigin::SurfaceRecreationFailed));
             __android_log_print(ANDROID_LOG_ERROR, kLogTag,
                                 "Software smoke could not recreate the native Vulkan surface");
             scheduleFrame();
