@@ -373,6 +373,7 @@ class GameActivityVulkanSmokeTest {
     companion object {
         private const val PHASE_RECONCILING = 3
         private const val PHASE_SEALED = 4
+        private const val PHASE_INVALID = 5
         private const val WAIT_TIMEOUT_MS = 10_000L
         private const val POLL_INTERVAL_MS = 25L
         private const val FULLSCREEN_STABLE_MS = 500L
