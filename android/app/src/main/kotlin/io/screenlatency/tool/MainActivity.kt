@@ -5,6 +5,7 @@ import android.os.Handler
 import android.os.Looper
 import android.os.Bundle
 import android.os.SystemClock
+import android.provider.Settings
 import android.util.TypedValue
 import android.view.InputEvent
 import android.view.KeyEvent
@@ -35,6 +36,8 @@ private const val SAVED_NATIVE_DIAGNOSTICS = "native_diagnostics"
 private const val SAVED_NATIVE_ATTEMPT_SUMMARY = "native_attempt_summary"
 private const val MAX_SAVED_NATIVE_DIAGNOSTICS_CHARS = 16_384
 private const val NATIVE_INPUT_READINESS_TIMEOUT_MS = 2_000L
+private const val IMMERSIVE_MODE_CONFIRMATION_SETTING = "immersive_mode_confirmations"
+private const val IMMERSIVE_MODE_CONFIRMATION_CONFIRMED = "confirmed"
 private val PROCESS_OPERATION_GENERATION = AtomicLong()
 
 private fun nextOperationGeneration(restoredAttemptSummary: String = ""): Long {
@@ -76,6 +79,8 @@ class MainActivity : GameActivity() {
     private var softwareSmokeMode = false
     private var softwareSmokeReadinessRequested = false
     private var softwareSmokeAttemptArmed = false
+    private var softwareSmokeArmTimestampUptimeNs = 0L
+    private var softwareSmokeImmersiveConfirmationDeniedForTest = false
     private var originalSystemUiVisibility = 0
     private var restoredNativeDiagnostics = ""
     private var restoredNativeAttemptSummary = ""
@@ -529,7 +534,9 @@ class MainActivity : GameActivity() {
         BuildConfig.SOFTWARE_SMOKE_ENABLED && window.decorView.hasWindowFocus()
 
     fun startSoftwareSmokeForTest(): Boolean {
-        if (!BuildConfig.SOFTWARE_SMOKE_ENABLED || softwareSmokeMode || !window.decorView.hasWindowFocus()) return false
+        if (!BuildConfig.SOFTWARE_SMOKE_ENABLED || softwareSmokeMode ||
+            !window.decorView.hasWindowFocus() || !softwareSmokeImmersiveConfirmationEstablishedForTest()
+        ) return false
         softwareSmokeMode = true
         nativeInputMode = true
         nativeInputDrainRequested = false
@@ -544,12 +551,15 @@ class MainActivity : GameActivity() {
 
     /** Starts an isolated software-only attempt for the API 36 framework input smoke test. */
     fun beginSoftwareSmokeForTest(): Boolean {
-        if (!softwareSmokeMode || !BuildConfig.SOFTWARE_SMOKE_ENABLED) return false
+        if (!softwareSmokeMode || !BuildConfig.SOFTWARE_SMOKE_ENABLED ||
+            !softwareSmokeImmersiveConfirmationEstablishedForTest()
+        ) return false
         nativeInputMode = true
         nativeInputDrainRequested = false
         val generation = nextOperationGeneration().also { operationGeneration = it }
         pulseRunning = true
         softwareSmokeAttemptArmed = false
+        softwareSmokeArmTimestampUptimeNs = 0L
         softwareSmokeReadinessRequested = NativeStimulusBridge.requestInputReadiness(generation)
         if (!softwareSmokeReadinessRequested) {
             pulseRunning = false
@@ -562,14 +572,42 @@ class MainActivity : GameActivity() {
         softwareSmokeReadinessRequested &&
             NativeStimulusBridge.inputReadinessAcknowledged(operationGeneration)
 
+    /** Reads the confirmation value established by the disposable-emulator smoke setup. */
+    fun softwareSmokeImmersiveConfirmationEstablishedForTest(): Boolean =
+        BuildConfig.SOFTWARE_SMOKE_ENABLED &&
+            !softwareSmokeImmersiveConfirmationDeniedForTest &&
+            Settings.Secure.getString(contentResolver, IMMERSIVE_MODE_CONFIRMATION_SETTING) ==
+            IMMERSIVE_MODE_CONFIRMATION_CONFIRMED
+
+    /** Forces the smoke-only confirmation gate to reject an attempt in deterministic tests. */
+    fun setSoftwareSmokeImmersiveConfirmationDeniedForTest(denied: Boolean) {
+        if (BuildConfig.SOFTWARE_SMOKE_ENABLED) {
+            softwareSmokeImmersiveConfirmationDeniedForTest = denied
+        }
+    }
+
+    /** Arms only after native input drain and a confirmed, focused fullscreen window. */
     fun armSoftwareSmokeAfterReadinessForTest(): Boolean {
-        if (!softwareSmokeInputReadinessAcknowledgedForTest() || softwareSmokeAttemptArmed) return false
+        if (!softwareSmokeInputReadinessAcknowledgedForTest() || softwareSmokeAttemptArmed ||
+            !softwareSmokeImmersiveConfirmationEstablishedForTest() ||
+            !softwareSmokeFullscreenReadyForTest()
+        ) return false
+        val armedAtUptimeNs = System.nanoTime()
         softwareSmokeAttemptArmed = NativeStimulusBridge.beginSoftwareSmoke(
             operationGeneration,
-            System.nanoTime(),
+            armedAtUptimeNs,
         )
+        softwareSmokeArmTimestampUptimeNs = if (softwareSmokeAttemptArmed) armedAtUptimeNs else 0L
         return softwareSmokeAttemptArmed
     }
+
+    /** Returns the exact monotonic timestamp accepted by native for this smoke attempt. */
+    fun softwareSmokeArmTimestampUptimeNsForTest(): Long =
+        if (BuildConfig.SOFTWARE_SMOKE_ENABLED && softwareSmokeAttemptArmed) {
+            softwareSmokeArmTimestampUptimeNs
+        } else {
+            0L
+        }
 
     fun acknowledgeSoftwareSmokeForTest(): Boolean =
         softwareSmokeMode && BuildConfig.SOFTWARE_SMOKE_ENABLED &&
@@ -593,9 +631,6 @@ class MainActivity : GameActivity() {
     }
 
     fun softwareSmokeSnapshotForTest(): NativeAttemptSnapshot {
-        if (softwareSmokeInputReadinessAcknowledgedForTest() && !softwareSmokeAttemptArmed) {
-            armSoftwareSmokeAfterReadinessForTest()
-        }
         val snapshot = NativeStimulusBridge.attemptSnapshot()
         if (!nativeInputDrainRequested &&
             snapshot.available && snapshot.readyForInputDrain
@@ -613,6 +648,11 @@ class MainActivity : GameActivity() {
         listOf(
             restoredNativeDiagnostics,
             restoredNativeAttemptSummary,
+            if (BuildConfig.SOFTWARE_SMOKE_ENABLED) {
+                "smoke_arm_timestamp_uptime_ns=$softwareSmokeArmTimestampUptimeNs"
+            } else {
+                ""
+            },
             displayModeDiagnostic(),
             NativeStimulusBridge.attemptDiagnostics(),
         ).filter { it.isNotBlank() }.joinToString("\n")

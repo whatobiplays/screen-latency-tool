@@ -36,9 +36,13 @@ The existing Activity starts the GameActivity native loop. The Kotlin USB probe 
 
 The **Run 250 ms Vulkan stimulus** button uses the same validated USB session as the existing 10 ms diagnostic. Before the first E002 OUT request, the probe verifies the protected fixture serial, durably advances the request-ID counter, and arms the native attempt. E001 preflight and the 10 ms diagnostic do not arm this attempt. An exact E002 retry reuses the same request and does not arm again.
 
-GameActivity input can arrive before the firmware acknowledges E002. The native attempt validates the event and changes its target immediately. The acknowledgement later binds the assigned firmware sequence to the same generation. A failed acknowledgement, USB transfer, or lifecycle transition invalidates that generation. Input timestamps retain GameActivity's nanosecond values in Android's uptime clock domain; the armed time comes from Android uptime milliseconds. Events whose millisecond timestamp equals the arm time are rejected as ambiguous. These timestamps remain separate from fixture DWT ticks and do not establish T0. See the [GameActivity key event contract](https://developer.android.com/reference/games/game-activity/struct/game-activity-key-event) and [`InputEvent.getEventTime`](https://developer.android.com/reference/android/view/InputEvent#getEventTime()).
+GameActivity input can arrive before the firmware acknowledges E002. Native validates each event and updates its target immediately; the later acknowledgement binds the firmware sequence to the same generation. A failed acknowledgement, USB transfer, or lifecycle transition invalidates that generation.
 
-One validated Button A down changes the target from black to white. The matching release changes the target back to black and is unmeasured. Both events must come from the same associated device, have valid system provenance, arrive in order, and use a non-repeated key event. Duplicate, stale, ambiguous, wrong-device, wrong-button, or out-of-order input invalidates the attempt. The native event timestamp is converted from GameActivity nanoseconds to Android uptime milliseconds for diagnostics; it is not fixture DWT time and does not establish T0.
+`MainActivity` supplies the arm time from `System.nanoTime()` in nanoseconds. Android uses its uptime clock basis for both `System.nanoTime()` and input event timestamps. The native GameActivity key-event struct reports times in nanoseconds, while framework `KeyEvent`s use millisecond uptime values. The smoke waits for the first representable timestamp strictly after the arm time; equality remains invalid. Fixture DWT timestamps stay separate and do not establish T0. See the [GameActivity key event contract](https://developer.android.com/reference/games/game-activity/struct/game-activity-key-event), [native `GameActivityKeyEvent` definition](https://android.googlesource.com/platform/frameworks/opt/gamesdk/+/615bcdd6936e29fdc406df4da12e2ccc3bdfe0b6/game-activity/prefab-src/modules/game-activity/include/game-activity/GameActivity.h), [`InputEvent.getEventTime`](https://developer.android.com/reference/android/view/InputEvent#getEventTime()), and [`SystemClock`](https://developer.android.com/reference/android/os/SystemClock).
+
+One validated Button A down changes the target from black to white. The matching release changes the target back to black and is unmeasured. Both events must come from the same associated device, have valid system provenance, arrive in order, and use a non-repeated key event. Duplicate, stale, ambiguous, wrong-device, wrong-button, or out-of-order input invalidates the attempt.
+
+Native diagnostics keep event and receive timestamps in nanoseconds on Android's uptime clock basis. For its comparison log, the smoke scales the framework event time from milliseconds to nanoseconds; it does not convert native timestamps to milliseconds. These diagnostics are separate from fixture DWT time and do not establish T0.
 
 The native attempt uses a 250 ms default stimulus. After the USB operation succeeds, the app allows at most 500 ms for acknowledgement, one valid down/up pair, and successful white-then-black frame presentations. Once those conditions hold, `MainActivity` stops forwarding gamepad events and requests a native input drain. The native looper processes queued key events before closing ingress and sealing; a queued duplicate therefore invalidates the attempt. The white target is not extended to hide a missed frame. Cancellation, Activity pause or destruction, USB failure, or surface loss invalidates the generation.
 
@@ -61,7 +65,9 @@ The native loop stops scheduling frames when the Activity has no valid window or
 
 The host test target exercises input validation, duplicates and ordering, acknowledgement and USB reconciliation, queued-input drain before sealing, lifecycle invalidation, missing-frame invalidation, timestamp conversion and the arm boundary, bounded diagnostics, and repeated frame sampling. The fake presentation backend records acquire, sample, record, submit, and present order. It verifies that input does not submit a frame and that continuous FIFO sampling keeps the current target visible across frames. A separate retirement-policy test verifies that successful idle and device-lost results permit cleanup, while any other idle error leaves resource retirement unconfirmed.
 
-On API 36, `GameActivityVulkanSmokeTest` launches the regular Activity, waits for window focus, and starts the software-only fullscreen mode. In the `softwareSmoke` build it requests a native surface teardown and recreation on the renderer thread, then waits for stable FIFO frames and checks that diagnostics report the actual device-idle retirement path. The test arms a software-only attempt and injects a gamepad A-button down/up pair through `UiAutomation.injectInputEvent`. Android's input dispatcher delivers the events through `MainActivity` into GameActivity's native input buffer. The test confirms both native edges, a white stimulus followed by black, successful Vulkan FIFO frames, and the retirement-path diagnostic. The fixture-association bypass is enabled only in the `softwareSmoke` build, which sends no USB command. The emulator result covers Android input and renderer integration. It provides no evidence about physical gamepads, panel response, latency, or measurement.
+On API 36, `GameActivitySmokeTest` launches the regular Activity, waits for window focus, and enters software-only fullscreen mode. It recreates the native surface on the renderer thread, waits for stable FIFO frames, and checks the retirement diagnostics. The test injects a gamepad A-button down/up pair through `UiAutomation.injectInputEvent`; Android routes those events through `MainActivity` into GameActivity's native input buffer. It verifies both input edges, the white-to-black transition, successful Vulkan FIFO frames, and the retirement path. Only the `softwareSmoke` build includes the fixture-association bypass, and that variant sends no USB command. Emulator results cover Android input and renderer integration, not physical gamepads, panel response, latency, or measurement.
+
+Before each injected press, the smoke waits up to 50 ms for a whole-millisecond uptime timestamp later than the native nanosecond arm time. Native input validation stays strict, and the 500 ms reconciliation deadline is unchanged.
 
 Run the applicable checks from the repository root:
 
@@ -73,10 +79,31 @@ ctest --test-dir /tmp/screen-latency-native --output-on-failure
 
 ```sh
 ./android/gradlew -p android test assembleDebug
-./android/gradlew -p android assembleRelease connectedSoftwareSmokeAndroidTest
+./android/gradlew -p android assembleRelease
 ```
 
-The instrumentation command requires an API 36 emulator. CI creates a temporary Google APIs x86_64 AVD, installs the dedicated `softwareSmoke` APK, and runs this bounded test. Standard Debug and Release APKs do not include the fixture-association bypass. Emulator output does not count as physical measurement evidence.
+## API 36 software smoke
+
+Run the bounded instrumentation smoke only on one of these disposable AVDs:
+
+- Local: `screen-latency-api36-arm64` with ABI `arm64-v8a`.
+- Hosted CI: `screen-latency-api36` with ABI `x86_64`.
+
+Set `ANDROID_SERIAL` to the selected emulator and make sure it is the only connected ADB device. The setup script checks the serial, AVD name, API level, ABI, and emulator identity; writes the immersive-confirmation setting; reboots; waits for Android to finish booting; and verifies the setting and identity again. Run setup before each positive smoke so SystemUI loads the saved confirmation state before the app starts:
+
+```sh
+ANDROID_SERIAL=emulator-5554 ./.github/scripts/prepare_smoke_immersive_confirmation.sh
+ANDROID_SERIAL=emulator-5554 ./android/gradlew -p android connectedSoftwareSmokeAndroidTest
+```
+
+For a local-only unconfirmed-start check, the instrumentation runner argument below clears the setting, verifies that starting software stimulus is rejected before immersive entry, and restores the setting. It is restricted to `screen-latency-api36-arm64`; run it only on that local disposable AVD, then run the setup script again before a positive smoke:
+
+```sh
+ANDROID_SERIAL=emulator-5554 ./android/gradlew -p android connectedSoftwareSmokeAndroidTest \
+  -Pandroid.testInstrumentationRunnerArguments.unconfirmed_start_only=true
+```
+
+The `softwareSmoke` variant is test-only. Standard Debug and Release APKs do not include the fixture-association bypass, and the smoke sends no USB command. Do not run these instrumentation commands or the setup script on a physical device or a personal AVD. Emulator output does not count as physical measurement evidence.
 
 ## Request-ID persistence
 

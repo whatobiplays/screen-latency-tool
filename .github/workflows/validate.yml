@@ -50,7 +50,13 @@ jobs:
           distribution: temurin
           java-version: '21'
           cache: gradle
-          cache-dependency-path: android/gradle/wrapper/gradle-wrapper.properties
+          cache-dependency-path: |
+            android/settings.gradle.kts
+            android/build.gradle.kts
+            android/app/build.gradle.kts
+            android/probe/build.gradle.kts
+            android/gradle.properties
+            android/gradle/wrapper/gradle-wrapper.properties
       - uses: android-actions/setup-android@651bceb6f9ca583f16b8d75b62c36ded2ae6fc9c # v4.0.0
         with:
           # setup-android v4 tokenizes this input on spaces.
@@ -138,6 +144,10 @@ jobs:
             exit 1
           fi
           echo "serial=${matching_serials[0]}" >> "${GITHUB_OUTPUT}"
+      - name: Confirm immersive mode on the verified smoke AVD
+        env:
+          ANDROID_SERIAL: ${{ steps.boot-emulator.outputs.serial }}
+        run: bash .github/scripts/prepare_smoke_immersive_confirmation.sh
       - name: Run the bounded GameActivity and Vulkan integration smoke
         env:
           ANDROID_SERIAL: ${{ steps.boot-emulator.outputs.serial }}

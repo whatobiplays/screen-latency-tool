@@ -1,7 +1,10 @@
 package io.screenlatency.tool
 
 import android.content.Intent
+import android.os.ParcelFileDescriptor
 import android.os.SystemClock
+import android.provider.Settings
+import android.util.Log
 import android.view.InputDevice
 import android.view.KeyCharacterMap
 import android.view.KeyEvent
@@ -10,19 +13,74 @@ import androidx.test.core.app.ApplicationProvider
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
 
 /** Exercises real framework delivery into GameActivity and software Vulkan presentation. */
 @RunWith(AndroidJUnit4::class)
-class GameActivityVulkanSmokeTest {
+class GameActivitySmokeTest {
+    @Test
+    fun timestampReadinessTimeoutDoesNotInjectInput() {
+        val deadlineSamples = longArrayOf(1_000L, 1_050L)
+        var deadlineSampleIndex = 0
+        var injectedEventCount = 0
+
+        val timeout = try {
+            injectGamepadPress(
+                armedAtUptimeNs = 1_000L * NANOS_PER_MILLISECOND + NANOS_PER_MILLISECOND / 2,
+                uptimeMillis = { 1_000L },
+                deadlineUptimeMillis = {
+                    if (deadlineSampleIndex >= deadlineSamples.size) {
+                        throw AssertionError("Timestamp readiness polled after its simulated deadline")
+                    }
+                    deadlineSamples[deadlineSampleIndex++]
+                },
+                yieldThread = {},
+                injectInputEvent = {
+                    injectedEventCount++
+                    false
+                },
+            )
+            null
+        } catch (failure: AssertionError) {
+            failure
+        }
+
+        assertTrue(
+            "Timestamp readiness did not fail at its bounded timeout",
+            timeout?.message?.contains(
+                "No strictly later millisecond input timestamp became available within 50 ms; " +
+                    "arm_uptime_ns=1000500000 candidate_uptime_ms=1000",
+            ) == true,
+        )
+        assertEquals("Input was dispatched before its timestamp became eligible", 0, injectedEventCount)
+    }
+
     @Test
     fun gameActivityInputChangesNativeVulkanStimulus() {
         val context = ApplicationProvider.getApplicationContext<android.content.Context>()
+        val automation = InstrumentationRegistry.getInstrumentation().uiAutomation
+        assertDisposableSmokeEmulator(automation)
+        val unconfirmedStartOnly =
+            InstrumentationRegistry.getArguments().getString(UNCONFIRMED_START_ONLY_ARGUMENT) == "true"
+        if (unconfirmedStartOnly) {
+            assertEquals(
+                "The unconfirmed-start check is restricted to the local disposable AVD",
+                LOCAL_API_36_ARM64_AVD,
+                shellOutput(automation, "getprop ro.boot.qemu.avd_name"),
+            )
+            runUnconfirmedStartOnly(context, automation)
+            return
+        }
+        assertEquals(
+            "The positive smoke requires confirmation before the Activity launches",
+            IMMERSIVE_MODE_CONFIRMATION_CONFIRMED,
+            immersiveModeConfirmationSetting(context),
+        )
         val intent = Intent(context, MainActivity::class.java)
         val scenario = ActivityScenario.launch<MainActivity>(intent)
-        val automation = InstrumentationRegistry.getInstrumentation().uiAutomation
         try {
             assertTrue("Vulkan FIFO rendering did not become ready", waitUntil(scenario) { snapshot ->
                 snapshot.available && snapshot.fifoReady && snapshot.successfulVulkanFrameCount > 0L
@@ -34,6 +92,7 @@ class GameActivityVulkanSmokeTest {
             scenario.onActivity { activity ->
                 assertTrue("Software smoke mode could not enter fullscreen", activity.startSoftwareSmokeForTest())
             }
+
             val framesBeforeSurfaceRecreation = snapshot(scenario).successfulVulkanFrameCount
             scenario.onActivity { activity ->
                 assertTrue(
@@ -65,6 +124,35 @@ class GameActivityVulkanSmokeTest {
                     "renderer_retirement_path=surface-teardown-device-idle-no-present-engine-proof",
                 ),
             )
+
+            var confirmationDeniedBeginAccepted = true
+            scenario.onActivity { activity ->
+                activity.setSoftwareSmokeImmersiveConfirmationDeniedForTest(denied = true)
+            }
+            try {
+                scenario.onActivity { activity ->
+                    assertTrue("Smoke mode or fullscreen focus was missing before begin guard check",
+                        activity.softwareSmokeFullscreenReadyForTest())
+                    assertFalse("Confirmation test gate did not deny begin",
+                        activity.softwareSmokeImmersiveConfirmationEstablishedForTest())
+                    confirmationDeniedBeginAccepted = activity.beginSoftwareSmokeForTest()
+                }
+                assertFalse(
+                    "An Activity accepted begin while the confirmation test gate was denying it",
+                    confirmationDeniedBeginAccepted,
+                )
+                assertEquals("Rejected begin created a native attempt", 0L, snapshot(scenario).generation)
+            } finally {
+                scenario.onActivity { activity ->
+                    activity.setSoftwareSmokeImmersiveConfirmationDeniedForTest(denied = false)
+                }
+            }
+            scenario.onActivity { activity ->
+                assertTrue("Actual immersive confirmation was not established after begin guard check",
+                    activity.softwareSmokeImmersiveConfirmationEstablishedForTest())
+            }
+
+            val firstAttemptPriorState = snapshot(scenario)
             scenario.onActivity { activity ->
                 assertTrue("Native software attempt could not be armed", activity.beginSoftwareSmokeForTest())
             }
@@ -72,13 +160,61 @@ class GameActivityVulkanSmokeTest {
                 "Native looper did not acknowledge the pre-attempt input drain",
                 waitForSmokeInputReadiness(scenario),
             )
+            assertSnapshotPollingDidNotArm(scenario, firstAttemptPriorState)
+
+            var confirmationDeniedArmAccepted = true
             scenario.onActivity { activity ->
+                activity.setSoftwareSmokeImmersiveConfirmationDeniedForTest(denied = true)
+            }
+            try {
+                scenario.onActivity { activity ->
+                    assertTrue(
+                        "Input readiness was revoked before the unconfirmed arm check",
+                        activity.softwareSmokeInputReadinessAcknowledgedForTest(),
+                    )
+                    assertTrue(
+                        "Smoke mode or fullscreen focus was missing before the unconfirmed arm check",
+                        activity.softwareSmokeFullscreenReadyForTest(),
+                    )
+                    assertFalse("Confirmation test gate did not deny arm",
+                        activity.softwareSmokeImmersiveConfirmationEstablishedForTest())
+                    confirmationDeniedArmAccepted = activity.armSoftwareSmokeAfterReadinessForTest()
+                }
+                assertFalse(
+                    "An Activity accepted arm while the confirmation test gate was denying it",
+                    confirmationDeniedArmAccepted,
+                )
+                assertSnapshotPollingDidNotArm(scenario, firstAttemptPriorState)
+            } finally {
+                scenario.onActivity { activity ->
+                    activity.setSoftwareSmokeImmersiveConfirmationDeniedForTest(denied = false)
+                }
+            }
+            scenario.onActivity { activity ->
+                assertTrue("Actual immersive confirmation was not established before explicit arm",
+                    activity.softwareSmokeImmersiveConfirmationEstablishedForTest())
+            }
+            var firstAttemptArmTimestampUptimeNs = 0L
+            scenario.onActivity { activity ->
+                assertTrue(
+                    "Input readiness was revoked before the confirmed arm check",
+                    activity.softwareSmokeInputReadinessAcknowledgedForTest(),
+                )
+                assertTrue(
+                    "Smoke mode or fullscreen focus was missing before the confirmed arm check",
+                    activity.softwareSmokeFullscreenReadyForTest(),
+                )
                 assertTrue("Native software attempt could not arm after the drain acknowledgement",
                     activity.armSoftwareSmokeAfterReadinessForTest())
+                firstAttemptArmTimestampUptimeNs = activity.softwareSmokeArmTimestampUptimeNsForTest()
             }
 
-            SystemClock.sleep(2)
-            assertTrue("Android gamepad down event was rejected", injectGamepadPress(automation))
+            assertTrue(
+                "Android gamepad down event was rejected",
+                injectGamepadPress(firstAttemptArmTimestampUptimeNs) { event ->
+                    automation.injectInputEvent(event, true)
+                },
+            )
             val provisionalInputPresented = waitUntil(scenario) { snapshot ->
                 snapshot.downSeen && snapshot.upSeen && snapshot.whitePresented &&
                     snapshot.blackPresentedAfterWhite && snapshot.acknowledgedSequence == 0L &&
@@ -152,6 +288,7 @@ class GameActivityVulkanSmokeTest {
                 idleBlackBaselineRestored,
             )
 
+            val secondAttemptPriorState = snapshot(scenario)
             scenario.onActivity { activity ->
                 assertTrue("Second software attempt could not request native input readiness",
                     activity.beginSoftwareSmokeForTest())
@@ -160,9 +297,12 @@ class GameActivityVulkanSmokeTest {
                 "Native looper did not acknowledge readiness for delayed input delivery",
                 waitForSmokeInputReadiness(scenario),
             )
+            assertSnapshotPollingDidNotArm(scenario, secondAttemptPriorState)
+            var secondAttemptArmTimestampUptimeNs = 0L
             scenario.onActivity { activity ->
                 assertTrue("Second software attempt could not arm after the drain acknowledgement",
                     activity.armSoftwareSmokeAfterReadinessForTest())
+                secondAttemptArmTimestampUptimeNs = activity.softwareSmokeArmTimestampUptimeNsForTest()
             }
             var secondUsbCompletionAccepted = false
             scenario.onActivity { activity ->
@@ -186,7 +326,9 @@ class GameActivityVulkanSmokeTest {
                     !reconcilingBeforeInput.downSeen && !reconcilingBeforeInput.upSeen,
             )
             assertTrue("Delayed GameActivity button pair was rejected",
-                injectGamepadPress(automation))
+                injectGamepadPress(secondAttemptArmTimestampUptimeNs) { event ->
+                    automation.injectInputEvent(event, true)
+                })
             val delayedInputSealed = waitUntil(scenario) { current ->
                 current.available && current.phase == PHASE_SEALED &&
                     current.downSeen && current.upSeen && current.whitePresented &&
@@ -202,11 +344,13 @@ class GameActivityVulkanSmokeTest {
                     delayedInputSealed)
             }
 
+            val thirdAttemptPriorState = snapshot(scenario)
             scenario.onActivity { activity ->
                 assertTrue("Third software attempt could not be armed", activity.beginSoftwareSmokeForTest())
             }
             assertTrue("Native looper did not acknowledge readiness for the active recreation case",
                 waitForSmokeInputReadiness(scenario))
+            assertSnapshotPollingDidNotArm(scenario, thirdAttemptPriorState)
             scenario.onActivity { activity ->
                 assertTrue("Third software attempt did not arm after input drain",
                     activity.armSoftwareSmokeAfterReadinessForTest())
@@ -232,15 +376,184 @@ class GameActivityVulkanSmokeTest {
         }
     }
 
-    private fun injectGamepadPress(automation: android.app.UiAutomation): Boolean {
-        val downTime = SystemClock.uptimeMillis()
+    private fun runUnconfirmedStartOnly(
+        context: android.content.Context,
+        automation: android.app.UiAutomation,
+    ) {
+        var scenario: ActivityScenario<MainActivity>? = null
+        try {
+            setImmersiveModeConfirmation(automation, confirmed = false)
+            assertEquals(
+                "The isolated negative run did not clear immersive confirmation before launch",
+                "null",
+                shellOutput(automation, "settings get secure $IMMERSIVE_MODE_CONFIRMATION_SETTING"),
+            )
+            Log.i(SMOKE_TEST_LOG_TAG, "Running local-only unconfirmed-start check.")
+
+            val launched = ActivityScenario.launch<MainActivity>(Intent(context, MainActivity::class.java))
+            scenario = launched
+            assertTrue("Vulkan FIFO rendering did not become ready for the negative start check", waitUntil(launched) { current ->
+                current.available && current.fifoReady && current.successfulVulkanFrameCount > 0L
+            })
+            assertTrue("Activity window did not receive focus for the negative start check", waitForWindowFocus(launched))
+
+            var startAccepted = true
+            launched.onActivity { activity ->
+                assertFalse(
+                    "Activity accepted immersive confirmation before the unconfirmed start check",
+                    activity.softwareSmokeImmersiveConfirmationEstablishedForTest(),
+                )
+                assertTrue("Activity lost window focus before the unconfirmed start check",
+                    activity.softwareSmokeWindowFocusedForTest())
+                startAccepted = activity.startSoftwareSmokeForTest()
+            }
+            assertFalse("Unconfirmed start entered immersive stimulus mode", startAccepted)
+
+            val state = snapshot(launched)
+            assertTrue("Native renderer was unavailable during the negative start check", state.available)
+            assertEquals("Unconfirmed start created a native attempt", 0L, state.generation)
+            assertFalse("Unconfirmed start accepted a button-down event", state.downSeen)
+            assertFalse("Unconfirmed start accepted a button-up event", state.upSeen)
+            Log.i(SMOKE_TEST_LOG_TAG, "Unconfirmed start was rejected before immersive entry.")
+        } finally {
+            try {
+                scenario?.close()
+            } finally {
+                setImmersiveModeConfirmation(automation, confirmed = true)
+            }
+        }
+
+        assertEquals(
+            "The isolated negative run did not restore immersive confirmation",
+            IMMERSIVE_MODE_CONFIRMATION_CONFIRMED,
+            shellOutput(automation, "settings get secure $IMMERSIVE_MODE_CONFIRMATION_SETTING"),
+        )
+    }
+
+    private fun injectGamepadPress(
+        armedAtUptimeNs: Long,
+        uptimeMillis: () -> Long = { SystemClock.uptimeMillis() },
+        deadlineUptimeMillis: () -> Long = { SystemClock.uptimeMillis() },
+        yieldThread: () -> Unit = { Thread.yield() },
+        injectInputEvent: (KeyEvent) -> Boolean,
+    ): Boolean {
+        val boundaryMillis = armedAtUptimeNs / NANOS_PER_MILLISECOND
+        assertFalse(
+            "The millisecond timestamp at the arm boundary must remain ineligible",
+            isGameActivityEventTimeAfterArm(armedAtUptimeNs, boundaryMillis),
+        )
+        assertTrue(
+            "The next millisecond timestamp must follow the arm boundary",
+            isGameActivityEventTimeAfterArm(armedAtUptimeNs, boundaryMillis + 1),
+        )
+        val downTime = awaitGameActivityEventTimeAfterArm(
+            armedAtUptimeNs = armedAtUptimeNs,
+            uptimeMillis = uptimeMillis,
+            deadlineUptimeMillis = deadlineUptimeMillis,
+            yieldThread = yieldThread,
+        )
         val down = gamepadEvent(downTime, downTime, KeyEvent.ACTION_DOWN)
-        if (!automation.injectInputEvent(down, true)) return false
+        android.util.Log.i(
+            SMOKE_TEST_LOG_TAG,
+            "smoke_input_timing arm_uptime_ns=$armedAtUptimeNs " +
+                "down_event_uptime_ns=${downTime * NANOS_PER_MILLISECOND}",
+        )
+        if (!injectInputEvent(down)) return false
 
         SystemClock.sleep(150)
-        val up = gamepadEvent(downTime, SystemClock.uptimeMillis(), KeyEvent.ACTION_UP)
-        return automation.injectInputEvent(up, true)
+        val upTime = SystemClock.uptimeMillis()
+        val up = gamepadEvent(downTime, upTime, KeyEvent.ACTION_UP)
+        android.util.Log.i(
+            SMOKE_TEST_LOG_TAG,
+            "smoke_input_release_timing arm_uptime_ns=$armedAtUptimeNs " +
+                "up_event_uptime_ns=${upTime * NANOS_PER_MILLISECOND}",
+        )
+        return injectInputEvent(up)
     }
+
+    /** Waits at most 50 ms for a framework timestamp after the native arm boundary. */
+    private fun awaitGameActivityEventTimeAfterArm(
+        armedAtUptimeNs: Long,
+        uptimeMillis: () -> Long,
+        deadlineUptimeMillis: () -> Long,
+        yieldThread: () -> Unit,
+    ): Long {
+        assertTrue("The native smoke arm timestamp is unavailable", armedAtUptimeNs > 0L)
+        val deadlineUptimeMs = deadlineUptimeMillis() + KEY_EVENT_TIMESTAMP_READY_TIMEOUT_MS
+        while (true) {
+            val candidateUptimeMs = uptimeMillis()
+            if (isGameActivityEventTimeAfterArm(armedAtUptimeNs, candidateUptimeMs)) {
+                val eventTimeUptimeNs = candidateUptimeMs * NANOS_PER_MILLISECOND
+                android.util.Log.i(
+                    SMOKE_TEST_LOG_TAG,
+                    "smoke_input_timestamp_ready arm_uptime_ns=$armedAtUptimeNs " +
+                        "event_uptime_ns=$eventTimeUptimeNs",
+                )
+                return candidateUptimeMs
+            }
+            if (deadlineUptimeMillis() >= deadlineUptimeMs) {
+                throw AssertionError(
+                    "No strictly later millisecond input timestamp became available within " +
+                        "${KEY_EVENT_TIMESTAMP_READY_TIMEOUT_MS} ms; " +
+                        "arm_uptime_ns=$armedAtUptimeNs candidate_uptime_ms=$candidateUptimeMs",
+                )
+            }
+            yieldThread()
+        }
+    }
+
+    private fun isGameActivityEventTimeAfterArm(armedAtUptimeNs: Long, eventTimeUptimeMs: Long): Boolean =
+        eventTimeUptimeMs * NANOS_PER_MILLISECOND > armedAtUptimeNs
+
+    private fun assertDisposableSmokeEmulator(automation: android.app.UiAutomation) {
+        assertEquals(
+            "Smoke setup requires an Android emulator",
+            "1",
+            shellOutput(automation, "getprop ro.kernel.qemu"),
+        )
+        assertEquals(
+            "Smoke setup requires API 36",
+            "36",
+            shellOutput(automation, "getprop ro.build.version.sdk"),
+        )
+        val avdName = shellOutput(automation, "getprop ro.boot.qemu.avd_name")
+        val expectedAbi = when (avdName) {
+            LOCAL_API_36_ARM64_AVD -> "arm64-v8a"
+            HOSTED_API_36_X86_64_AVD -> "x86_64"
+            else -> throw AssertionError("Immersive setup is restricted to the approved smoke AVDs: $avdName")
+        }
+        assertEquals(
+            "Smoke AVD ABI did not match its approved identity",
+            expectedAbi,
+            shellOutput(automation, "getprop ro.product.cpu.abi"),
+        )
+    }
+
+    private fun setImmersiveModeConfirmation(
+        automation: android.app.UiAutomation,
+        confirmed: Boolean,
+    ) {
+        val command = if (confirmed) {
+            "settings put secure $IMMERSIVE_MODE_CONFIRMATION_SETTING $IMMERSIVE_MODE_CONFIRMATION_CONFIRMED"
+        } else {
+            "settings delete secure $IMMERSIVE_MODE_CONFIRMATION_SETTING"
+        }
+        shellOutput(automation, command)
+        val expected = if (confirmed) IMMERSIVE_MODE_CONFIRMATION_CONFIRMED else "null"
+        assertEquals(
+            "Immersive confirmation setting did not reach the requested state",
+            expected,
+            shellOutput(automation, "settings get secure $IMMERSIVE_MODE_CONFIRMATION_SETTING"),
+        )
+    }
+
+    private fun immersiveModeConfirmationSetting(context: android.content.Context): String? =
+        Settings.Secure.getString(context.contentResolver, IMMERSIVE_MODE_CONFIRMATION_SETTING)
+
+    private fun shellOutput(automation: android.app.UiAutomation, command: String): String =
+        ParcelFileDescriptor.AutoCloseInputStream(automation.executeShellCommand(command))
+            .bufferedReader()
+            .use { it.readText().trim() }
 
     private fun gamepadEvent(downTime: Long, eventTime: Long, action: Int): KeyEvent =
         KeyEvent(
@@ -350,6 +663,23 @@ class GameActivityVulkanSmokeTest {
         return false
     }
 
+    private fun assertSnapshotPollingDidNotArm(
+        scenario: ActivityScenario<MainActivity>,
+        priorState: NativeAttemptSnapshot,
+    ) {
+        val polledState = snapshot(scenario)
+        assertEquals(
+            "Snapshot polling armed before explicit arm authorization",
+            priorState.generation,
+            polledState.generation,
+        )
+        assertEquals(
+            "Snapshot polling changed the native phase before explicit arm authorization",
+            priorState.phase,
+            polledState.phase,
+        )
+    }
+
     private fun waitForDiagnostic(
         scenario: ActivityScenario<MainActivity>,
         expected: String,
@@ -371,6 +701,12 @@ class GameActivityVulkanSmokeTest {
     }
 
     companion object {
+        private const val UNCONFIRMED_START_ONLY_ARGUMENT = "unconfirmed_start_only"
+        private const val SMOKE_TEST_LOG_TAG = "GameActivitySmokeTest"
+        private const val IMMERSIVE_MODE_CONFIRMATION_SETTING = "immersive_mode_confirmations"
+        private const val IMMERSIVE_MODE_CONFIRMATION_CONFIRMED = "confirmed"
+        private const val LOCAL_API_36_ARM64_AVD = "screen-latency-api36-arm64"
+        private const val HOSTED_API_36_X86_64_AVD = "screen-latency-api36"
         private const val PHASE_RECONCILING = 3
         private const val PHASE_SEALED = 4
         private const val PHASE_INVALID = 5
@@ -378,5 +714,7 @@ class GameActivityVulkanSmokeTest {
         private const val POLL_INTERVAL_MS = 25L
         private const val FULLSCREEN_STABLE_MS = 500L
         private const val FULLSCREEN_STABLE_FRAME_COUNT = 20L
+        private const val KEY_EVENT_TIMESTAMP_READY_TIMEOUT_MS = 50L
+        private const val NANOS_PER_MILLISECOND = 1_000_000L
     }
 }

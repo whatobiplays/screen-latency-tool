@@ -23,7 +23,7 @@ class CaptureAndroidSmokeDiagnosticsTest(unittest.TestCase):
         self.runner_temp.mkdir()
         self.results = self.root / "results"
         self.results.mkdir()
-        (self.results / "TEST-GameActivityVulkanSmokeTest.xml").write_text(
+        (self.results / "TEST-GameActivitySmokeTest.xml").write_text(
             "<testsuite><testcase name='gameActivityInputChangesNativeVulkanStimulus'/></testsuite>\n",
             encoding="utf-8",
         )
@@ -102,7 +102,7 @@ class CaptureAndroidSmokeDiagnosticsTest(unittest.TestCase):
     def test_publishes_bounded_sanitized_runtime_and_test_evidence(self):
         output = self.collect()
 
-        self.assertTrue((output / "connected-test-results/TEST-GameActivityVulkanSmokeTest.xml").is_file())
+        self.assertTrue((output / "connected-test-results/TEST-GameActivitySmokeTest.xml").is_file())
         self.assertTrue((output / "connected-test-report/index.html").is_file())
         self.assertTrue((output / "emulator-startup.log").is_file())
         self.assertTrue((output / "instrumentation-logcat.txt").is_file())
