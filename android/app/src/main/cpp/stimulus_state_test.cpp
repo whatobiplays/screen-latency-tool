@@ -1,16 +1,64 @@
 #include "stimulus_state.h"
+#include "vulkan_retirement_policy.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cassert>
+#include <condition_variable>
+#include <future>
+#include <mutex>
 #include <stdexcept>
 #include <cstdint>
 #include <limits>
 #include <string>
+#include <thread>
 #include <vector>
 
 using namespace screen_latency;
 
 namespace {
+
+class BlockingUptimeClock {
+public:
+    std::atomic<std::int64_t> nowNs{0};
+
+    std::int64_t read() {
+        const std::int64_t captured = nowNs.load(std::memory_order_relaxed);
+        std::unique_lock<std::mutex> guard(mutex_);
+        if (!blockNextRead_) return captured;
+        blockNextRead_ = false;
+        readBlocked_ = true;
+        condition_.notify_all();
+        condition_.wait(guard, [this]() { return releaseRead_; });
+        releaseRead_ = false;
+        return captured;
+    }
+
+    void blockNextRead() {
+        std::lock_guard<std::mutex> guard(mutex_);
+        blockNextRead_ = true;
+        readBlocked_ = false;
+        releaseRead_ = false;
+    }
+
+    void waitUntilBlocked() {
+        std::unique_lock<std::mutex> guard(mutex_);
+        condition_.wait(guard, [this]() { return readBlocked_; });
+    }
+
+    void releaseBlockedRead() {
+        std::lock_guard<std::mutex> guard(mutex_);
+        releaseRead_ = true;
+        condition_.notify_all();
+    }
+
+private:
+    std::mutex mutex_;
+    std::condition_variable condition_;
+    bool blockNextRead_ = false;
+    bool readBlocked_ = false;
+    bool releaseRead_ = false;
+};
 
 constexpr std::int64_t kArmMs = 1'000;
 constexpr int kSource = StimulusState::kGamepadSource;
@@ -87,7 +135,7 @@ void testQueuedInputDrainsBeforeReadinessBecomesVisible() {
 void testProvisionalEventsChangeTargetBeforeAcknowledgement() {
     StimulusState state;
     arm(state);
-    assert(!state.acknowledge(2, 17));
+    assert(!state.acknowledge(2, 17, uptimeNs(kArmMs + 20)));
     assert(!state.finishUsb(2, true, kArmMs + 1));
     assert(state.snapshot().phase == AttemptPhase::AwaitingAcknowledgement);
     state.acceptInput(key(0, kArmMs + 1));
@@ -104,7 +152,7 @@ void testProvisionalEventsChangeTargetBeforeAcknowledgement() {
     const std::string provisionalDiagnostics = state.diagnostics();
     assert(provisionalDiagnostics.find("generation=1 sequence=0 input") != std::string::npos);
     assert(provisionalDiagnostics.find("generation=1 sequence=0 frame") != std::string::npos);
-    assert(state.acknowledge(1, 17));
+    assert(state.acknowledge(1, 17, uptimeNs(kArmMs + 20)));
     const std::string acknowledgedDiagnostics = state.diagnostics();
     assert(acknowledgedDiagnostics.find("generation=1 sequence=17 input") != std::string::npos);
     assert(acknowledgedDiagnostics.find("generation=1 sequence=17 frame") != std::string::npos);
@@ -112,7 +160,7 @@ void testProvisionalEventsChangeTargetBeforeAcknowledgement() {
     assert(acknowledgedDiagnostics.find("generation=1 sequence=0 frame") == std::string::npos);
     const AttemptSnapshot beforeRetry = state.snapshot();
     const std::string diagnosticsBeforeRetry = state.diagnostics();
-    assert(state.acknowledge(1, 17));
+    assert(state.acknowledge(1, 17, uptimeNs(kArmMs + 20)));
     const AttemptSnapshot afterRetry = state.snapshot();
     assert(afterRetry.generation == beforeRetry.generation);
     assert(afterRetry.downSeen && afterRetry.upSeen);
@@ -123,7 +171,7 @@ void testProvisionalEventsChangeTargetBeforeAcknowledgement() {
     assert(state.snapshot().phase == AttemptPhase::Reconciling);
     assert(state.snapshot().readyForInputDrain);
     assert(state.snapshot().ingressOpen);
-    assert(state.closeInputIngressAfterDrain(1));
+    assert(state.closeInputIngressAfterDrain(1, uptimeNs(kArmMs + 20)));
     assert(state.snapshot().phase == AttemptPhase::Sealed);
     assert(!state.snapshot().ingressOpen);
 }
@@ -133,7 +181,7 @@ void testRejectedProvisionalDiagnosticsKeepZeroSequence() {
     arm(state);
     state.acceptInput(key(0, kArmMs + 1, 4, 96, 0, true, true, 0));
     assert(state.snapshot().phase == AttemptPhase::Invalid);
-    assert(!state.acknowledge(1, 17));
+    assert(!state.acknowledge(1, 17, uptimeNs(kArmMs + 20)));
 
     const std::string diagnostics = state.diagnostics();
     assert(diagnostics.find("generation=1 sequence=0 input") != std::string::npos);
@@ -145,7 +193,7 @@ void testQueuedDuplicateInputPreventsSealAndEarlyDrainInvalidates() {
     {
         StimulusState state;
         arm(state);
-        assert(state.acknowledge(1, 17));
+        assert(state.acknowledge(1, 17, uptimeNs(kArmMs + 20)));
         state.acceptInput(key(0, kArmMs + 1));
         auto white = state.sampleForFrame(uptimeNs(kArmMs + 2));
         state.noteFrameResult(white, uptimeNs(kArmMs + 2), true, PresentOutcome::Success);
@@ -154,19 +202,19 @@ void testQueuedDuplicateInputPreventsSealAndEarlyDrainInvalidates() {
         state.noteFrameResult(black, uptimeNs(kArmMs + 4), true, PresentOutcome::Success);
         assert(state.finishUsb(1, true, kArmMs + 5));
         assert(state.snapshot().readyForInputDrain);
-        assert(!state.closeInputIngressAfterDrain(2));
+        assert(!state.closeInputIngressAfterDrain(2, uptimeNs(kArmMs + 20)));
         assert(state.snapshot().ingressOpen);
 
         // Represents a duplicate that was already queued when the UI closed forwarding.
         state.acceptInput(key(0, kArmMs + 6));
         assert(state.snapshot().phase == AttemptPhase::Invalid);
         assert(state.snapshot().failure == AttemptFailure::DuplicateOrOutOfOrderInput);
-        assert(!state.closeInputIngressAfterDrain(1));
+        assert(!state.closeInputIngressAfterDrain(1, uptimeNs(kArmMs + 20)));
     }
     {
         StimulusState state;
         arm(state);
-        assert(!state.closeInputIngressAfterDrain(1));
+        assert(!state.closeInputIngressAfterDrain(1, uptimeNs(kArmMs + 20)));
         assert(state.snapshot().failure == AttemptFailure::InputDrainBeforeReady);
     }
 }
@@ -225,14 +273,14 @@ void testAcknowledgementUsbAndLifecycleFailures() {
     {
         StimulusState state;
         arm(state);
-        assert(!state.acknowledge(1, 0));
+        assert(!state.acknowledge(1, 0, uptimeNs(kArmMs + 20)));
         assert(state.snapshot().failure == AttemptFailure::InvalidAcknowledgement);
     }
     {
         StimulusState state;
         arm(state);
-        assert(state.acknowledge(1, 17));
-        assert(!state.acknowledge(1, 18));
+        assert(state.acknowledge(1, 17, uptimeNs(kArmMs + 20)));
+        assert(!state.acknowledge(1, 18, uptimeNs(kArmMs + 20)));
         assert(state.snapshot().failure == AttemptFailure::InvalidAcknowledgement);
     }
     {
@@ -276,30 +324,30 @@ void testReconciliationRequiresWhiteThenLaterBlackAndTimesOut() {
     {
         StimulusState state;
         arm(state);
-        state.acknowledge(1, 17);
+        state.acknowledge(1, 17, uptimeNs(kArmMs + 20));
         state.acceptInput(key(0, kArmMs + 1));
         state.acceptInput(key(1, kArmMs + 2));
         assert(state.finishUsb(1, true, kArmMs + 3));
-        state.advanceTime(kArmMs + 3 + StimulusState::kReconciliationWindowMs);
+        state.advanceTime(uptimeNs(kArmMs + 3 + StimulusState::kReconciliationWindowMs));
         assert(state.snapshot().phase == AttemptPhase::Invalid);
         assert(state.snapshot().failure == AttemptFailure::MissingWhitePresentation);
     }
     {
         StimulusState state;
         arm(state);
-        state.acknowledge(1, 17);
+        state.acknowledge(1, 17, uptimeNs(kArmMs + 20));
         state.acceptInput(key(0, kArmMs + 1));
         const auto white = state.sampleForFrame(uptimeNs(kArmMs + 2));
         state.noteFrameResult(white, uptimeNs(kArmMs + 2), true, PresentOutcome::Success);
         state.acceptInput(key(1, kArmMs + 3));
         assert(state.finishUsb(1, true, kArmMs + 4));
-        state.advanceTime(kArmMs + 4 + StimulusState::kReconciliationWindowMs);
+        state.advanceTime(uptimeNs(kArmMs + 4 + StimulusState::kReconciliationWindowMs));
         assert(state.snapshot().failure == AttemptFailure::MissingBlackPresentation);
     }
     {
         StimulusState state;
         arm(state);
-        state.acknowledge(1, 17);
+        state.acknowledge(1, 17, uptimeNs(kArmMs + 20));
         state.acceptInput(key(0, kArmMs + 1));
         const auto white = state.sampleForFrame(uptimeNs(kArmMs + 2));
         state.noteFrameResult(white, uptimeNs(kArmMs + 2), true, PresentOutcome::Success);
@@ -307,7 +355,7 @@ void testReconciliationRequiresWhiteThenLaterBlackAndTimesOut() {
         const auto black = state.sampleForFrame(uptimeNs(kArmMs + 4));
         state.noteFrameResult(black, uptimeNs(kArmMs + 4), true, PresentOutcome::Success);
         assert(state.finishUsb(1, true, kArmMs + 5));
-        state.advanceTime(kArmMs + 5 + StimulusState::kReconciliationWindowMs);
+        state.advanceTime(uptimeNs(kArmMs + 5 + StimulusState::kReconciliationWindowMs));
         assert(state.snapshot().phase == AttemptPhase::Invalid);
         assert(state.snapshot().failure == AttemptFailure::ReconciliationTimedOut);
     }
@@ -315,18 +363,21 @@ void testReconciliationRequiresWhiteThenLaterBlackAndTimesOut() {
 
 void testReconciliationDeadlineRejectsOverflow() {
     const auto maximum = std::numeric_limits<std::int64_t>::max();
+    const auto maximumCompletionMs =
+        (maximum - StimulusState::kReconciliationWindowNs) /
+        StimulusState::kNanosecondsPerMillisecond;
     {
         StimulusState state;
         arm(state);
         assert(state.finishUsb(1, true,
-                               maximum - StimulusState::kReconciliationWindowMs));
+                               maximumCompletionMs));
         assert(state.snapshot().failure == AttemptFailure::None);
     }
     {
         StimulusState state;
         arm(state);
         assert(!state.finishUsb(1, true,
-                                maximum - StimulusState::kReconciliationWindowMs + 1));
+                                maximumCompletionMs + 1));
         assert(state.snapshot().phase == AttemptPhase::Invalid);
         assert(state.snapshot().failure == AttemptFailure::InvalidTimestamp);
         assert(state.diagnostics().find("failure=invalid-timestamp") != std::string::npos);
@@ -337,6 +388,259 @@ void testReconciliationDeadlineRejectsOverflow() {
         assert(!state.finishUsb(1, true, -1));
         assert(state.snapshot().failure == AttemptFailure::InvalidTimestamp);
     }
+}
+
+void testUsbSuccessDeadlineExpiresBeforeAcknowledgement() {
+    StimulusState state;
+    arm(state);
+    const std::int64_t completedAt = kArmMs + 10;
+    const std::int64_t deadline = completedAt + StimulusState::kReconciliationWindowMs;
+    assert(state.finishUsb(1, true, completedAt));
+
+    state.advanceTime(uptimeNs(deadline));
+
+    assert(state.snapshot().phase == AttemptPhase::Invalid);
+    assert(state.snapshot().failure == AttemptFailure::ReconciliationTimedOut);
+    assert(!state.acknowledge(1, 17, uptimeNs(kArmMs + 20)));
+}
+
+void testUsbSuccessDeadlineRejectsInputBeforeAcknowledgement() {
+    StimulusState state;
+    arm(state);
+    const std::int64_t completedAt = kArmMs + 10;
+    const std::int64_t deadline = completedAt + StimulusState::kReconciliationWindowMs;
+    assert(state.finishUsb(1, true, completedAt));
+
+    state.acceptInput(key(0, kArmMs + 11), uptimeNs(deadline));
+
+    assert(state.snapshot().phase == AttemptPhase::Invalid);
+    assert(state.snapshot().failure == AttemptFailure::ReconciliationTimedOut);
+    assert(!state.snapshot().downSeen);
+    assert(state.diagnostics().find("accepted=false") != std::string::npos);
+}
+
+void prepareReadyAttempt(StimulusState& state) {
+    arm(state);
+    assert(state.acknowledge(1, 17, uptimeNs(kArmMs + 1)));
+    state.acceptInput(key(0, kArmMs + 2));
+    const FrameSample white = state.sampleForFrame(uptimeNs(kArmMs + 3));
+    state.noteFrameResult(white, uptimeNs(kArmMs + 3), true, PresentOutcome::Success);
+    state.acceptInput(key(1, kArmMs + 4));
+    const FrameSample black = state.sampleForFrame(uptimeNs(kArmMs + 5));
+    state.noteFrameResult(black, uptimeNs(kArmMs + 5), true, PresentOutcome::Success);
+    assert(state.finishUsb(1, true, kArmMs + 6));
+    assert(state.snapshot().readyForInputDrain);
+}
+
+void prepareReadyAttemptWithClock(StimulusState& state,
+                                  std::atomic<std::int64_t>& clockNowNs) {
+    clockNowNs.store(uptimeNs(kArmMs + 100), std::memory_order_relaxed);
+    arm(state);
+    clockNowNs.store(uptimeNs(kArmMs + 1), std::memory_order_relaxed);
+    assert(state.acknowledge(1, 17, uptimeNs(kArmMs + 1)));
+    clockNowNs.store(uptimeNs(kArmMs + 2), std::memory_order_relaxed);
+    state.acceptInput(key(0, kArmMs + 1), uptimeNs(kArmMs + 2));
+    const FrameSample white = state.sampleForFrame(uptimeNs(kArmMs + 2));
+    state.noteFrameResult(white, uptimeNs(kArmMs + 2), true,
+                          PresentOutcome::Success, uptimeNs(kArmMs + 2));
+    clockNowNs.store(uptimeNs(kArmMs + 3), std::memory_order_relaxed);
+    state.acceptInput(key(1, kArmMs + 3), uptimeNs(kArmMs + 3));
+    clockNowNs.store(uptimeNs(kArmMs + 4), std::memory_order_relaxed);
+    const FrameSample black = state.sampleForFrame(uptimeNs(kArmMs + 4));
+    state.noteFrameResult(black, uptimeNs(kArmMs + 4), true,
+                          PresentOutcome::Success, uptimeNs(kArmMs + 4));
+    clockNowNs.store(uptimeNs(kArmMs + 5), std::memory_order_relaxed);
+    assert(state.finishUsb(1, true, kArmMs + 5));
+    assert(state.snapshot().readyForInputDrain);
+}
+
+void testLateAcknowledgementCannotStartReconciliation() {
+    StimulusState state;
+    arm(state);
+    const std::int64_t completedAt = kArmMs + 10;
+    const std::int64_t deadlineNs =
+        uptimeNs(completedAt + StimulusState::kReconciliationWindowMs);
+    assert(state.finishUsb(1, true, completedAt));
+
+    assert(!state.acknowledge(1, 17, deadlineNs));
+
+    assert(state.snapshot().phase == AttemptPhase::Invalid);
+    assert(state.snapshot().failure == AttemptFailure::ReconciliationTimedOut);
+    assert(state.snapshot().acknowledgedSequence == 0);
+}
+
+void testFinalDrainMustSealBeforeDeadline() {
+    const std::int64_t deadlineNs = uptimeNs(
+        kArmMs + 6 + StimulusState::kReconciliationWindowMs);
+    {
+        StimulusState state;
+        prepareReadyAttempt(state);
+        assert(state.closeInputIngressAfterDrain(1, deadlineNs - 1));
+        assert(state.snapshot().phase == AttemptPhase::Sealed);
+    }
+    {
+        StimulusState state;
+        prepareReadyAttempt(state);
+        assert(!state.closeInputIngressAfterDrain(1, deadlineNs));
+        assert(state.snapshot().phase == AttemptPhase::Invalid);
+        assert(state.snapshot().failure == AttemptFailure::ReconciliationTimedOut);
+    }
+}
+
+void testAuthoritativeClockRejectsStaleFinalDrainAtDeadline() {
+    const std::int64_t deadlineNs = uptimeNs(
+        kArmMs + 5 + StimulusState::kReconciliationWindowMs);
+    std::atomic<std::int64_t> clockNowNs{0};
+    StimulusState state([&clockNowNs]() {
+        return clockNowNs.load(std::memory_order_relaxed);
+    });
+    prepareReadyAttemptWithClock(state, clockNowNs);
+
+    clockNowNs.store(deadlineNs - 1, std::memory_order_relaxed);
+    const std::int64_t timestampSampledBeforeLock =
+        clockNowNs.load(std::memory_order_relaxed);
+    clockNowNs.store(deadlineNs, std::memory_order_relaxed);
+
+    assert(!state.closeInputIngressAfterDrain(1, timestampSampledBeforeLock));
+    assert(state.snapshot().phase == AttemptPhase::Invalid);
+    assert(state.snapshot().failure == AttemptFailure::ReconciliationTimedOut);
+}
+
+void testAuthoritativeClockEnforcesDeadlineBeforeAckAndInput() {
+    const std::int64_t completedAtMs = kArmMs + 5;
+    const std::int64_t deadlineNs = uptimeNs(
+        completedAtMs + StimulusState::kReconciliationWindowMs);
+    const auto makeState = [](std::atomic<std::int64_t>& nowNs) {
+        return StimulusState([&nowNs]() {
+            return nowNs.load(std::memory_order_relaxed);
+        });
+    };
+
+    {
+        std::atomic<std::int64_t> nowNs{uptimeNs(kArmMs + 100)};
+        StimulusState state = makeState(nowNs);
+        arm(state);
+        nowNs.store(uptimeNs(completedAtMs), std::memory_order_relaxed);
+        assert(state.finishUsb(1, true, completedAtMs));
+        nowNs.store(deadlineNs, std::memory_order_relaxed);
+
+        assert(!state.acknowledge(1, 17, uptimeNs(kArmMs + 20)));
+        assert(state.snapshot().phase == AttemptPhase::Invalid);
+        assert(state.snapshot().failure == AttemptFailure::ReconciliationTimedOut);
+        assert(state.snapshot().acknowledgedSequence == 0);
+    }
+    {
+        std::atomic<std::int64_t> nowNs{uptimeNs(kArmMs + 100)};
+        StimulusState state = makeState(nowNs);
+        arm(state);
+        nowNs.store(uptimeNs(completedAtMs), std::memory_order_relaxed);
+        assert(state.finishUsb(1, true, completedAtMs));
+        nowNs.store(deadlineNs, std::memory_order_relaxed);
+
+        state.acceptInput(key(0, kArmMs + 6), uptimeNs(kArmMs + 7));
+        assert(state.snapshot().phase == AttemptPhase::Invalid);
+        assert(state.snapshot().failure == AttemptFailure::ReconciliationTimedOut);
+        assert(!state.snapshot().downSeen);
+    }
+    {
+        std::atomic<std::int64_t> nowNs{uptimeNs(kArmMs + 100)};
+        StimulusState state = makeState(nowNs);
+        arm(state);
+        nowNs.store(uptimeNs(kArmMs + 1), std::memory_order_relaxed);
+        assert(state.acknowledge(1, 17, uptimeNs(kArmMs + 1)));
+        nowNs.store(uptimeNs(completedAtMs), std::memory_order_relaxed);
+        assert(state.finishUsb(1, true, completedAtMs));
+        nowNs.store(deadlineNs, std::memory_order_relaxed);
+
+        state.acceptInput(key(0, kArmMs + 2), uptimeNs(kArmMs + 7));
+        assert(state.snapshot().phase == AttemptPhase::Invalid);
+        assert(state.snapshot().failure == AttemptFailure::ReconciliationTimedOut);
+        assert(!state.snapshot().downSeen);
+    }
+}
+
+void testLockWaitCannotSealWithPreDeadlineTimestamp() {
+    const std::int64_t deadlineNs = uptimeNs(
+        kArmMs + 5 + StimulusState::kReconciliationWindowMs);
+    BlockingUptimeClock clock;
+    StimulusState state([&clock]() { return clock.read(); });
+    prepareReadyAttemptWithClock(state, clock.nowNs);
+
+    const std::int64_t staleTimestampNs = deadlineNs - 1;
+    clock.nowNs.store(staleTimestampNs, std::memory_order_relaxed);
+    clock.blockNextRead();
+    std::thread samplingThread([&]() {
+        (void)state.sampleForFrame(staleTimestampNs);
+    });
+    clock.waitUntilBlocked();
+
+    std::promise<void> drainStarted;
+    std::thread drainThread([&]() {
+        drainStarted.set_value();
+        (void)state.closeInputIngressAfterDrain(1, staleTimestampNs);
+    });
+    drainStarted.get_future().wait();
+    clock.nowNs.store(deadlineNs, std::memory_order_relaxed);
+    clock.releaseBlockedRead();
+    samplingThread.join();
+    drainThread.join();
+
+    assert(state.snapshot().phase == AttemptPhase::Invalid);
+    assert(state.snapshot().failure == AttemptFailure::ReconciliationTimedOut);
+}
+
+void testDuplicateUsbCompletionCannotExtendDeadline() {
+    StimulusState state;
+    arm(state);
+    const std::int64_t completedAt = kArmMs + 10;
+    const std::int64_t originalDeadlineNs =
+        uptimeNs(completedAt + StimulusState::kReconciliationWindowMs);
+    assert(state.finishUsb(1, true, completedAt));
+
+    assert(!state.finishUsb(1, true, completedAt + 100));
+    state.advanceTime(originalDeadlineNs);
+
+    assert(state.snapshot().phase == AttemptPhase::Invalid);
+    assert(state.snapshot().failure == AttemptFailure::ReconciliationTimedOut);
+}
+
+void testFrameAtDeadlineCannotBecomeTransitionEvidence() {
+    StimulusState state;
+    arm(state);
+    assert(state.acknowledge(1, 17, uptimeNs(kArmMs + 1)));
+    state.acceptInput(key(0, kArmMs + 2));
+    const std::int64_t completedAt = kArmMs + 10;
+    assert(state.finishUsb(1, true, completedAt));
+    const std::int64_t deadlineNs =
+        uptimeNs(completedAt + StimulusState::kReconciliationWindowMs);
+
+    const FrameSample lateWhite = state.sampleForFrame(deadlineNs);
+    state.noteFrameResult(lateWhite, deadlineNs, true, PresentOutcome::Success);
+
+    assert(state.snapshot().phase == AttemptPhase::Invalid);
+    assert(state.snapshot().failure == AttemptFailure::ReconciliationTimedOut);
+    assert(!state.snapshot().whitePresented);
+    assert(state.snapshot().successfulFrames == 0);
+}
+
+void testFrameSampleAtDeadlineSelectsBlackAfterInvalidation() {
+    StimulusState state;
+    arm(state);
+    assert(state.acknowledge(1, 17, uptimeNs(kArmMs + 1)));
+    state.acceptInput(key(0, kArmMs + 2));
+    const std::int64_t completedAt = kArmMs + 10;
+    assert(state.finishUsb(1, true, completedAt));
+    const std::int64_t deadlineNs = uptimeNs(
+        completedAt + StimulusState::kReconciliationWindowMs);
+
+    const FrameSample lateSample = state.sampleForFrame(deadlineNs);
+
+    assert(lateSample.attemptGeneration == 0);
+    assert(lateSample.color == StimulusColor::Black);
+    assert(state.snapshot().phase == AttemptPhase::Invalid);
+    assert(state.snapshot().failure == AttemptFailure::ReconciliationTimedOut);
+    assert(!state.snapshot().whitePresented);
+    assert(state.snapshot().successfulFrames == 0);
 }
 
 class FakeBackend final : public PresentationBackend {
@@ -376,6 +680,12 @@ class FakeBackend final : public PresentationBackend {
     PresentationOperationResult present(std::uint32_t slot,
                                         std::uint32_t imageIndex) override {
         operations.push_back("present:" + std::to_string(slot) + ":" + std::to_string(imageIndex));
+if (presentReturnUptimeNs >= 0) clockNowNs = presentReturnUptimeNs - 1;
+        if (maintenanceFenceCreationFailed) {
+            return maintenanceFenceFailureResult(
+                maintenanceFenceCreateResult,
+                {PresentOutcome::Success, true, fallbackPresentVulkanResult});
+        }
         return {presentOutcome, presentHasVulkanResult, presentVulkanResult};
     }
     std::int64_t monotonicUptimeNanos() const override {
@@ -392,15 +702,19 @@ class FakeBackend final : public PresentationBackend {
     bool submitHasVulkanResult = false;
     bool acquireHasVulkanResult = false;
     bool presentHasVulkanResult = false;
+    bool maintenanceFenceCreationFailed = false;
     std::int32_t waitVulkanResult = 0;
     std::int32_t recordVulkanResult = 0;
     std::int32_t submitVulkanResult = 0;
     std::int32_t acquireVulkanResult = 0;
     std::int32_t presentVulkanResult = 0;
+    std::int32_t maintenanceFenceCreateResult = -1;
+    std::int32_t fallbackPresentVulkanResult = 0;
     bool trackClockReads = false;
     std::uint64_t activeSwapchainGeneration = 1;
     PresentOutcome acquireOutcome = PresentOutcome::Success;
     PresentOutcome presentOutcome = PresentOutcome::Success;
+std::int64_t presentReturnUptimeNs = -1;
     std::uint32_t nextImage = 0;
     mutable std::int64_t clockNowNs = uptimeNs(kArmMs + 10);
     mutable std::vector<std::string> operations;
@@ -460,9 +774,10 @@ void testFrameCoordinatorSamplesOnlyAfterAcquireAndNeverOnInput() {
            std::string::npos);
 
     assert(frames.draw(backend, state) == PresentOutcome::Success);
-    assert(backend.operations[9] == "clock");
-    assert(backend.operations[10].find("record:0:") == 0);
-    assert(backend.operations[10].find(":white") != std::string::npos);
+    assert(backend.operations[9] == "acquire:0");
+    assert(backend.operations[10] == "clock");
+    assert(backend.operations[11].find("record:0:") == 0);
+    assert(backend.operations[11].find(":white") != std::string::npos);
     assert(state.snapshot().successfulFrames == 2);
 
     state.acceptInput(key(1, kArmMs + 5));
@@ -476,6 +791,35 @@ void testFrameCoordinatorSamplesOnlyAfterAcquireAndNeverOnInput() {
     assert(state.diagnostics().find("sample_uptime_ns=") != std::string::npos);
     assert(state.diagnostics().find("submit_call_uptime_ns=") != std::string::npos);
     assert(state.diagnostics().find("presentation=success") != std::string::npos);
+}
+
+void testPresentResultObservedAtDeadlineCannotCompleteReconciliation() {
+    StimulusState state;
+    arm(state);
+    assert(state.acknowledge(1, 17, uptimeNs(kArmMs + 1)));
+    state.acceptInput(key(0, kArmMs + 2));
+    const FrameSample white = state.sampleForFrame(uptimeNs(kArmMs + 3));
+    state.noteFrameResult(white, uptimeNs(kArmMs + 3) + 1, true, PresentOutcome::Success);
+    state.acceptInput(key(1, kArmMs + 4));
+
+    const std::int64_t completedAt = kArmMs + 10;
+    assert(state.finishUsb(1, true, completedAt));
+    const std::int64_t deadlineNs = uptimeNs(
+        completedAt + StimulusState::kReconciliationWindowMs);
+
+    FakeBackend backend;
+    backend.clockNowNs = deadlineNs - 3;
+    backend.presentReturnUptimeNs = deadlineNs;
+    FrameCoordinator frames(1);
+    assert(frames.draw(backend, state) == PresentOutcome::Success);
+
+    assert(state.snapshot().phase == AttemptPhase::Invalid);
+    assert(state.snapshot().failure == AttemptFailure::MissingBlackPresentation);
+    assert(state.snapshot().whitePresented);
+    assert(!state.snapshot().blackPresentedAfterWhite);
+    assert(state.snapshot().successfulFrames == 1);
+    assert(state.criticalSummary().find("summary_black_transition_frame") ==
+           std::string::npos);
 }
 
 void testFrameFailuresStopBeforeInvalidEvidenceIsRecorded() {
@@ -623,6 +967,25 @@ void testFirstLifecycleInvalidationRetainsCauseAndVulkanResult() {
     }
 }
 
+void testMaintenanceFenceAllocationFailureInvalidatesAndRetainsFallbackResult() {
+    StimulusState state;
+    arm(state);
+    state.acceptInput(key(0, kArmMs + 1));
+    FrameCoordinator frames(1);
+    FakeBackend backend;
+    backend.maintenanceFenceCreationFailed = true;
+    backend.maintenanceFenceCreateResult = -1;
+    backend.fallbackPresentVulkanResult = 0;
+
+    assert(frames.draw(backend, state) == PresentOutcome::Error);
+    assert(state.snapshot().phase == AttemptPhase::Invalid);
+    assert(state.snapshot().failure == AttemptFailure::LifecycleChanged);
+    const std::string summary = state.criticalSummary();
+    assert(summary.find("origin=vulkan-present") != std::string::npos);
+    assert(summary.find("vulkan_result=-1 fallback_vulkan_result=0") !=
+           std::string::npos);
+}
+
 void testSuboptimalPresentationIsDiagnosticButInvalidatesMeasurement() {
     StimulusState state;
     arm(state);
@@ -673,8 +1036,8 @@ void testCriticalAttemptSummarySurvivesEventOverflowAndRetainsTerminalEvidence()
         state.noteFrameResult(frame, frame.sampledAtUptimeNs + 1, true, PresentOutcome::Success);
     }
     assert(state.finishUsb(1, true, kArmMs + 700));
-    assert(state.acknowledge(1, 51));
-    assert(state.closeInputIngressAfterDrain(1));
+    assert(state.acknowledge(1, 51, uptimeNs(kArmMs + 20)));
+    assert(state.closeInputIngressAfterDrain(1, uptimeNs(kArmMs + 20)));
     assert(state.snapshot().phase == AttemptPhase::Sealed);
     assert(state.snapshot().droppedDiagnosticEvents > 0);
 
@@ -745,7 +1108,7 @@ void testOneFrameInFlightAndAttemptScopedLifecycleInvalidation() {
 
     StimulusState sealingState;
     arm(sealingState);
-    assert(sealingState.acknowledge(1, 29));
+    assert(sealingState.acknowledge(1, 29, uptimeNs(kArmMs + 20)));
     sealingState.acceptInput(key(0, kArmMs + 1));
     const FrameSample white = sealingState.sampleForFrame(uptimeNs(kArmMs + 2));
     sealingState.noteFrameResult(white, white.sampledAtUptimeNs + 1, true,
@@ -755,7 +1118,7 @@ void testOneFrameInFlightAndAttemptScopedLifecycleInvalidation() {
     sealingState.noteFrameResult(black, black.sampledAtUptimeNs + 1, true,
                                  PresentOutcome::Success);
     assert(sealingState.finishUsb(1, true, kArmMs + 5));
-    assert(sealingState.closeInputIngressAfterDrain(1));
+    assert(sealingState.closeInputIngressAfterDrain(1, uptimeNs(kArmMs + 20)));
     assert(sealingState.snapshot().phase == AttemptPhase::Sealed);
     assert(!sealingState.invalidate(2, AttemptFailure::LifecycleChanged));
     assert(sealingState.invalidate(1, AttemptFailure::LifecycleChanged));
@@ -780,7 +1143,7 @@ void testInputReceiptAndUsbCompletionTimestampsAreValidated() {
     {
         StimulusState state;
         arm(state);
-        assert(state.acknowledge(1, 9));
+        assert(state.acknowledge(1, 9, uptimeNs(kArmMs + 20)));
         assert(state.finishUsb(1, true, kArmMs + 10));
         state.acceptInput(key(0, kArmMs + 2), uptimeNs(kArmMs + 510));
         assert(state.snapshot().failure == AttemptFailure::ReconciliationTimedOut);
@@ -803,10 +1166,10 @@ void testPreAcknowledgementPressAndReleaseReconcileAfterUsbCompletion() {
     assert(state.snapshot().acknowledgedSequence == 0);
     assert(state.snapshot().whitePresented && state.snapshot().blackPresentedAfterWhite);
     assert(state.finishUsb(1, true, kArmMs + 8));
-    assert(state.acknowledge(1, 77));
+    assert(state.acknowledge(1, 77, uptimeNs(kArmMs + 20)));
     assert(state.snapshot().phase == AttemptPhase::Reconciling);
     assert(state.snapshot().readyForInputDrain);
-    assert(state.closeInputIngressAfterDrain(1));
+    assert(state.closeInputIngressAfterDrain(1, uptimeNs(kArmMs + 20)));
     assert(state.snapshot().phase == AttemptPhase::Sealed);
     assert(state.diagnostics().find("sequence=77 input event_uptime_ns=") != std::string::npos);
 }
@@ -958,10 +1321,22 @@ int main() {
     testInvalidationRequiresFreshPresentedBlackBaseline();
     testReconciliationRequiresWhiteThenLaterBlackAndTimesOut();
     testReconciliationDeadlineRejectsOverflow();
+    testUsbSuccessDeadlineExpiresBeforeAcknowledgement();
+    testUsbSuccessDeadlineRejectsInputBeforeAcknowledgement();
+    testLateAcknowledgementCannotStartReconciliation();
+    testFinalDrainMustSealBeforeDeadline();
+    testAuthoritativeClockRejectsStaleFinalDrainAtDeadline();
+    testAuthoritativeClockEnforcesDeadlineBeforeAckAndInput();
+    testLockWaitCannotSealWithPreDeadlineTimestamp();
+    testDuplicateUsbCompletionCannotExtendDeadline();
+    testFrameAtDeadlineCannotBecomeTransitionEvidence();
+    testFrameSampleAtDeadlineSelectsBlackAfterInvalidation();
     testFrameCoordinatorSamplesOnlyAfterAcquireAndNeverOnInput();
+testPresentResultObservedAtDeadlineCannotCompleteReconciliation();
     testFrameFailuresStopBeforeInvalidEvidenceIsRecorded();
     testFrameWaitTimeoutInvalidatesAndRecoversOnLaterPresentation();
     testFirstLifecycleInvalidationRetainsCauseAndVulkanResult();
+    testMaintenanceFenceAllocationFailureInvalidatesAndRetainsFallbackResult();
     testSuboptimalPresentationIsDiagnosticButInvalidatesMeasurement();
     testBoundedDiagnosticEvents();
     testCriticalAttemptSummarySurvivesEventOverflowAndRetainsTerminalEvidence();

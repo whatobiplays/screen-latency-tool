@@ -1,5 +1,6 @@
 #include "vulkan_renderer.h"
 #include "vulkan_retirement_policy.h"
+#include "renderer_process_admission.h"
 
 #include <android/log.h>
 #include <android/native_window.h>
@@ -25,6 +26,8 @@ constexpr const char* kSurfaceCapabilities2Extension = "VK_KHR_get_surface_capab
 constexpr const char* kSurfaceMaintenanceKhrExtension = "VK_KHR_surface_maintenance1";
 constexpr const char* kSurfaceMaintenanceExtExtension = "VK_EXT_surface_maintenance1";
 constexpr std::uint64_t kFenceWaitTimeoutNs = 1'000'000'000;
+// The pinned NDK header does not declare VK_EXT_present_timing's VkResult.
+constexpr std::int32_t kPresentTimingQueueFullResult = -1000208000;
 
 void logError(const char* operation, VkResult result) {
     __android_log_print(ANDROID_LOG_ERROR, kLogTag, "%s failed with VkResult %d", operation,
@@ -39,10 +42,6 @@ bool hasExtension(const std::vector<VkExtensionProperties>& extensions, const ch
 
 bool containsFlag(VkFlags supported, VkFlags candidate) {
     return (supported & candidate) == candidate;
-}
-
-std::int64_t monotonicUptimeMillis() {
-    return screen_latency::monotonicUptimeNanos() / 1'000'000;
 }
 
 }  // namespace
@@ -60,6 +59,8 @@ struct VulkanRenderer::SwapchainResources {
     std::vector<VkSemaphore> renderComplete;
     std::vector<VkFence> presentComplete;
     std::vector<bool> presentCompletionUnknown;
+    PresentRetirementEvidence retirementEvidence =
+        PresentRetirementEvidence::EveryQueuedPresentHasFence;
     std::uint64_t generation = 0;
     std::uint32_t firstPresentedImage = std::numeric_limits<std::uint32_t>::max();
     bool commandBuffersAllocated = false;
@@ -72,7 +73,8 @@ VulkanRenderer::~VulkanRenderer() {
 }
 
 bool VulkanRenderer::onWindowAvailable(ANativeWindow* window) {
-    if (window == nullptr || terminalFailure_) return false;
+    if (window == nullptr || terminalFailure_ ||
+        rendererProcessAdmission().restartRequired()) return false;
     if (window_ == window && surface_ != VK_NULL_HANDLE && activeSwapchain_ != nullptr) return true;
     if (window_ != nullptr) {
         if (!teardownSurface(false)) return false;
@@ -108,7 +110,8 @@ void VulkanRenderer::requestRecreation() {
 }
 
 void VulkanRenderer::drawFrame() {
-    if (terminalFailure_ || window_ == nullptr || device_ == VK_NULL_HANDLE ||
+    if (terminalFailure_ || rendererProcessAdmission().restartRequired() ||
+        window_ == nullptr || device_ == VK_NULL_HANDLE ||
         surface_ == VK_NULL_HANDLE) {
         return;
     }
@@ -127,7 +130,7 @@ void VulkanRenderer::drawFrame() {
 
     const PresentOutcome outcome = frameCoordinator_.draw(*this, stimulusState_);
     if (terminalFailure_) return;
-    stimulusState_.advanceTime(monotonicUptimeMillis());
+    stimulusState_.advanceTime(monotonicUptimeNanos());
     if (retirementWaitTimedOut_) {
         retirementWaitTimedOut_ = false;
         ready_.store(false, std::memory_order_release);
@@ -153,6 +156,7 @@ void VulkanRenderer::shutdown() {
     if (instance_ != VK_NULL_HANDLE) {
         vkDestroyInstance(instance_, nullptr);
         instance_ = VK_NULL_HANDLE;
+        physicalDevice_ = VK_NULL_HANDLE;
     }
     if (window_ != nullptr) {
         ANativeWindow_release(window_);
@@ -161,12 +165,14 @@ void VulkanRenderer::shutdown() {
 }
 
 bool VulkanRenderer::readyForArm() const {
-    return ready_.load(std::memory_order_acquire) && fifoReady() &&
+    return !rendererProcessAdmission().restartRequired() &&
+           ready_.load(std::memory_order_acquire) && fifoReady() &&
            renderedFrameCount() > 0 && stimulusState_.blackBaselinePresented();
 }
 
 bool VulkanRenderer::fifoReady() const {
-    return fifoReady_.load(std::memory_order_acquire) &&
+    return !rendererProcessAdmission().restartRequired() &&
+           fifoReady_.load(std::memory_order_acquire) &&
            stimulusState_.blackBaselinePresented();
 }
 
@@ -188,9 +194,32 @@ std::string VulkanRenderer::lastRetirementPath() const {
 }
 
 std::string VulkanRenderer::configurationDiagnostics() const {
-    std::lock_guard<std::mutex> guard(configurationMutex_);
-    return configurationDiagnostics_ + "\nrenderer_terminal_reason=" + terminalFailureReason_ +
-           "\nrenderer_retirement_path=" + retirementPath_;
+    std::string diagnostics;
+    {
+        std::lock_guard<std::mutex> guard(configurationMutex_);
+        diagnostics = configurationDiagnostics_ + "\nrenderer_terminal_reason=" +
+                     terminalFailureReason_ + "\nrenderer_retirement_path=" + retirementPath_;
+    }
+    diagnostics += "\nrenderer_process_disposition=";
+    diagnostics += rendererProcessAdmission().dispositionName();
+    return diagnostics;
+}
+
+bool VulkanRenderer::hasUnretiredResources() const {
+    if (window_ != nullptr || instance_ != VK_NULL_HANDLE ||
+        device_ != VK_NULL_HANDLE ||
+        surface_ != VK_NULL_HANDLE || commandPool_ != VK_NULL_HANDLE ||
+        activeSwapchain_ != nullptr || !retiredSwapchains_.empty() ||
+        acquiredImageResourcesRetained_) {
+        return true;
+    }
+    for (const FrameSlot& slot : frameSlots_) {
+        if (slot.imageAvailable != VK_NULL_HANDLE || slot.renderComplete != VK_NULL_HANDLE ||
+            slot.imageAcquired != VK_NULL_HANDLE) {
+            return true;
+        }
+    }
+    return false;
 }
 
 std::int64_t VulkanRenderer::monotonicUptimeNanos() const {
@@ -208,6 +237,9 @@ void VulkanRenderer::publishActiveSwapchainGeneration() {
 }
 
 void VulkanRenderer::failTerminal(const char* reason) {
+    if (acquiredImageResourcesRetained_) {
+        rendererProcessAdmission().requireRestartRequired();
+    }
     terminalFailure_ = true;
     ready_.store(false, std::memory_order_release);
     fifoReady_.store(false, std::memory_order_release);
@@ -219,6 +251,7 @@ void VulkanRenderer::failTerminal(const char* reason) {
 }
 
 bool VulkanRenderer::initializeForWindow() {
+    if (terminalFailure_ || rendererProcessAdmission().restartRequired()) return false;
     const auto failInitialization = [this]() {
         shutdown();
         return false;
@@ -240,6 +273,7 @@ bool VulkanRenderer::initializeForWindow() {
 }
 
 bool VulkanRenderer::createInstance() {
+    if (terminalFailure_ || rendererProcessAdmission().restartRequired()) return false;
     if (instance_ != VK_NULL_HANDLE) return true;
     std::uint32_t extensionCount = 0;
     VkResult result = vkEnumerateInstanceExtensionProperties(nullptr, &extensionCount, nullptr);
@@ -307,6 +341,7 @@ bool VulkanRenderer::createInstance() {
 }
 
 bool VulkanRenderer::createSurface() {
+    if (terminalFailure_ || rendererProcessAdmission().restartRequired()) return false;
     if (surface_ != VK_NULL_HANDLE) return true;
     if (instance_ == VK_NULL_HANDLE || window_ == nullptr) return false;
     VkAndroidSurfaceCreateInfoKHR createInfo{VK_STRUCTURE_TYPE_ANDROID_SURFACE_CREATE_INFO_KHR};
@@ -317,6 +352,7 @@ bool VulkanRenderer::createSurface() {
 }
 
 bool VulkanRenderer::selectPhysicalDevice() {
+    if (terminalFailure_ || rendererProcessAdmission().restartRequired()) return false;
     maintenanceDiagnostics_.clear();
     std::uint32_t deviceCount = 0;
     VkResult result = vkEnumeratePhysicalDevices(instance_, &deviceCount, nullptr);
@@ -417,6 +453,7 @@ bool VulkanRenderer::chooseMaintenanceExtension() {
 }
 
 bool VulkanRenderer::createDevice() {
+    if (terminalFailure_ || rendererProcessAdmission().restartRequired()) return false;
     const std::array<float, 1> priorities{1.0f};
     std::array<VkDeviceQueueCreateInfo, 2> queueInfos{};
     std::uint32_t queueInfoCount = 0;
@@ -499,6 +536,7 @@ bool VulkanRenderer::ensureDeviceForSurface() {
 }
 
 bool VulkanRenderer::createFrameResources() {
+    if (terminalFailure_ || rendererProcessAdmission().restartRequired()) return false;
     bool anyFrameSlotResource = false;
     bool allFrameSlotResources = true;
     for (const FrameSlot& slot : frameSlots_) {
@@ -550,7 +588,8 @@ bool VulkanRenderer::createFrameResources() {
 
 bool VulkanRenderer::createSwapchain(VkSwapchainKHR oldSwapchain,
                                      std::unique_ptr<SwapchainResources>* created) {
-    if (created == nullptr || window_ == nullptr || surface_ == VK_NULL_HANDLE) return false;
+    if (terminalFailure_ || rendererProcessAdmission().restartRequired() || created == nullptr ||
+        window_ == nullptr || surface_ == VK_NULL_HANDLE) return false;
     VkSurfaceCapabilitiesKHR capabilities{};
     VkResult result = vkGetPhysicalDeviceSurfaceCapabilitiesKHR(physicalDevice_, surface_, &capabilities);
     if (result != VK_SUCCESS) {
@@ -679,6 +718,7 @@ bool VulkanRenderer::createSwapchain(VkSwapchainKHR oldSwapchain,
 }
 
 bool VulkanRenderer::createSwapchainResources(SwapchainResources* resources) {
+    if (terminalFailure_ || rendererProcessAdmission().restartRequired()) return false;
     std::uint32_t imageCount = 0;
     VkResult result = vkGetSwapchainImagesKHR(device_, resources->handle, &imageCount, nullptr);
     if (result != VK_SUCCESS || imageCount == 0) return false;
@@ -807,7 +847,8 @@ void VulkanRenderer::destroySwapchainResources(SwapchainResources* resources) {
 }
 
 bool VulkanRenderer::recreateSwapchain() {
-    if (window_ == nullptr || surface_ == VK_NULL_HANDLE) return false;
+    if (terminalFailure_ || rendererProcessAdmission().restartRequired() ||
+        window_ == nullptr || surface_ == VK_NULL_HANDLE) return false;
     if (!activeSwapchain_) {
         std::unique_ptr<SwapchainResources> created;
         if (!createSwapchain(VK_NULL_HANDLE, &created)) return replaceSurface();
@@ -821,8 +862,13 @@ bool VulkanRenderer::recreateSwapchain() {
     // Keep at most one retired generation. If a later recreation arrives before
     // that generation is proven retired, use the bounded surface-replacement path.
     const SwapchainRecreationPath recreationPath = chooseSwapchainRecreationPath(
-        maintenancePresentFencesEnabled_, presentResultUncertain_,
-        static_cast<std::uint32_t>(retiredSwapchains_.size()));
+        maintenancePresentFencesEnabled_, activeSwapchain_->retirementEvidence,
+        static_cast<std::uint32_t>(retiredSwapchains_.size()), surfaceReplacementRequired_);
+    if (recreationPath == SwapchainRecreationPath::RetainAndFail) {
+        acquiredImageResourcesRetained_ = true;
+        failTerminal("swapchain-retirement-evidence-incomplete-resources-retained");
+        return false;
+    }
     if (recreationPath == SwapchainRecreationPath::SurfaceReplacement) {
         return replaceSurface();
     }
@@ -852,6 +898,8 @@ bool VulkanRenderer::recreateSwapchain() {
                 retirementWaitTimedOut_ = false;
                 if (replaceSurface()) return true;
                 failTerminal("core-retirement-timeout-resources-retained");
+            } else {
+                failTerminal("core-render-retirement-unconfirmed");
             }
             return false;
         }
@@ -869,7 +917,7 @@ bool VulkanRenderer::recreateSwapchain() {
     std::unique_ptr<SwapchainResources> retired = std::move(activeSwapchain_);
     activeSwapchain_ = std::move(created);
     publishActiveSwapchainGeneration();
-    if (maintenancePresentFencesEnabled_) {
+    if (recreationPath == SwapchainRecreationPath::PresentFenceRetirement) {
         destroySwapchainResources(retired.get());
         setRetirementPath("same-surface-present-fence-retired");
     } else {
@@ -882,9 +930,11 @@ bool VulkanRenderer::recreateSwapchain() {
 }
 
 bool VulkanRenderer::replaceSurface() {
-    if (window_ == nullptr) return false;
+    if (terminalFailure_ || rendererProcessAdmission().restartRequired() || window_ == nullptr) {
+        return false;
+    }
     if (!teardownSurface(false)) return false;
-    presentResultUncertain_ = false;
+    surfaceReplacementRequired_ = false;
     if (terminalFailure_) return false;
     if (!createSurface()) {
         failTerminal("android-surface-recreation-failed");
@@ -962,7 +1012,7 @@ PresentationOperationResult VulkanRenderer::acquire(std::uint32_t frameSlot,
             if (!waitForPresentFence(*activeSwapchain_, *imageIndex,
                                      &presentFenceWaitResult,
                                      &hasPresentFenceWaitResult)) {
-                presentResultUncertain_ = true;
+                surfaceReplacementRequired_ = true;
                 if (!releaseAcquiredImage(frameSlot, *imageIndex)) {
                     acquiredImageResourcesRetained_ = true;
                     failTerminal("present-fence-acquire-recovery-unavailable");
@@ -987,6 +1037,7 @@ PresentationOperationResult VulkanRenderer::acquire(std::uint32_t frameSlot,
         return {PresentOutcome::OutOfDate, true, static_cast<std::int32_t>(result)};
     }
     if (result == VK_ERROR_SURFACE_LOST_KHR) {
+        surfaceReplacementRequired_ = true;
         return {PresentOutcome::SurfaceLost, true, static_cast<std::int32_t>(result)};
     }
     logError("vkAcquireNextImageKHR", result);
@@ -1140,9 +1191,96 @@ PresentationOperationResult VulkanRenderer::present(std::uint32_t frameSlot,
     VkFence presentFence = VK_NULL_HANDLE;
     VkSwapchainPresentFenceInfoEXT fenceInfoExt{
         VK_STRUCTURE_TYPE_SWAPCHAIN_PRESENT_FENCE_INFO_EXT};
+
+    const auto outcomeForResult = [](VkResult result) {
+        if (result == VK_SUCCESS) return PresentOutcome::Success;
+        if (result == VK_SUBOPTIMAL_KHR) return PresentOutcome::Suboptimal;
+        if (result == VK_ERROR_OUT_OF_DATE_KHR) return PresentOutcome::OutOfDate;
+        if (result == VK_ERROR_SURFACE_LOST_KHR) return PresentOutcome::SurfaceLost;
+        return PresentOutcome::Error;
+    };
+    const auto finishPresent = [&](VkResult result) {
+        const PresentQueueDisposition disposition = classifyPresentQueueResult(
+            static_cast<std::int32_t>(result), VK_SUCCESS, VK_SUBOPTIMAL_KHR,
+            VK_ERROR_OUT_OF_DATE_KHR, VK_ERROR_SURFACE_LOST_KHR,
+            VK_ERROR_FULL_SCREEN_EXCLUSIVE_MODE_LOST_EXT,
+            kPresentTimingQueueFullResult, VK_ERROR_OUT_OF_HOST_MEMORY,
+            VK_ERROR_OUT_OF_DEVICE_MEMORY, VK_ERROR_DEVICE_LOST);
+        const PresentRecoveryPath recovery =
+            choosePresentRecoveryPath(disposition, presentFence != VK_NULL_HANDLE);
+        SwapchainResources& swapchainResources = *activeSwapchain_;
+        const std::int32_t resultCode = static_cast<std::int32_t>(result);
+
+        if (result == VK_ERROR_SURFACE_LOST_KHR) {
+            surfaceReplacementRequired_ = true;
+        }
+
+        if (recovery == PresentRecoveryPath::WaitForPresentFence) {
+            if (swapchainResources.presentComplete[imageIndex] != VK_NULL_HANDLE) {
+                acquiredImageResourcesRetained_ = true;
+                failTerminal("present-fence-ownership-conflict-resources-retained");
+                return PresentationOperationResult{PresentOutcome::Error, true, resultCode};
+            }
+            swapchainResources.presentComplete[imageIndex] = presentFence;
+            presentFence = VK_NULL_HANDLE;
+            swapchainResources.presentCompletionUnknown[imageIndex] = false;
+        } else if (recovery == PresentRecoveryPath::CoreDeferredRetirement) {
+            if (swapchainResources.retirementEvidence ==
+                PresentRetirementEvidence::EveryQueuedPresentHasFence) {
+                swapchainResources.retirementEvidence =
+                    PresentRetirementEvidence::KnownQueuedPresentWithoutFence;
+            }
+            swapchainResources.presentCompletionUnknown[imageIndex] = false;
+        } else if (recovery == PresentRecoveryPath::RetainAcquiredImage) {
+            if (presentFence != VK_NULL_HANDLE) {
+                vkDestroyFence(device_, presentFence, nullptr);
+                presentFence = VK_NULL_HANDLE;
+            }
+            swapchainResources.retirementEvidence =
+                PresentRetirementEvidence::PresentNotEnqueued;
+            swapchainResources.presentCompletionUnknown[imageIndex] = false;
+            acquiredImageResourcesRetained_ = true;
+            setRetirementPath("present-not-enqueued-acquired-image-retained");
+            failTerminal("present-not-enqueued-acquired-image-retained");
+            return PresentationOperationResult{PresentOutcome::Error, true, resultCode};
+        } else {
+            if (presentFence != VK_NULL_HANDLE) {
+                swapchainResources.presentComplete[imageIndex] = presentFence;
+                presentFence = VK_NULL_HANDLE;
+            }
+            swapchainResources.retirementEvidence =
+                disposition == PresentQueueDisposition::DeviceLost
+                    ? PresentRetirementEvidence::DeviceLost
+                    : PresentRetirementEvidence::UnknownQueueResult;
+            swapchainResources.presentCompletionUnknown[imageIndex] = true;
+            acquiredImageResourcesRetained_ = true;
+            if (disposition == PresentQueueDisposition::DeviceLost) {
+                setRetirementPath("device-lost-during-present-resources-retained");
+                failTerminal("device-lost-during-present-resources-retained");
+            } else {
+                setRetirementPath("unknown-present-result-resources-retained");
+                failTerminal("unknown-present-result-resources-retained");
+            }
+            return PresentationOperationResult{PresentOutcome::Error, true, resultCode};
+        }
+
+        if (swapchainResources.firstPresentedImage ==
+            std::numeric_limits<std::uint32_t>::max()) {
+            swapchainResources.firstPresentedImage = imageIndex;
+        }
+        if (result != VK_SUCCESS && result != VK_SUBOPTIMAL_KHR) {
+            logError("vkQueuePresentKHR", result);
+        }
+        return PresentationOperationResult{outcomeForResult(result), true, resultCode};
+    };
+
     if (maintenancePresentFencesEnabled_) {
         VkFenceCreateInfo fenceInfo{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
-        VkResult createResult = vkCreateFence(device_, &fenceInfo, nullptr, &presentFence);
+        VkFence fenceOutput = VK_NULL_HANDLE;
+        const VkResult createResult = vkCreateFence(device_, &fenceInfo, nullptr, &fenceOutput);
+        presentFence = takeFenceOutputOnSuccess<VkFence>(
+            static_cast<std::int32_t>(createResult), static_cast<std::int32_t>(VK_SUCCESS),
+            [&fenceOutput]() { return fenceOutput; });
         if (createResult != VK_SUCCESS) {
             logError("vkCreateFence(present-retirement)", createResult);
             if (createResult == VK_ERROR_DEVICE_LOST) {
@@ -1152,24 +1290,9 @@ PresentationOperationResult VulkanRenderer::present(std::uint32_t frameSlot,
                         static_cast<std::int32_t>(createResult)};
             }
             const VkResult releaseResult = vkQueuePresentKHR(presentQueue_, &presentInfo);
-            // No present fence exists here, so later recreation must use the conservative path.
-            presentResultUncertain_ = true;
-            if (releaseResult == VK_SUCCESS || releaseResult == VK_SUBOPTIMAL_KHR) {
-                activeSwapchain_->presentCompletionUnknown[imageIndex] = false;
-                if (activeSwapchain_->firstPresentedImage ==
-                    std::numeric_limits<std::uint32_t>::max()) {
-                    activeSwapchain_->firstPresentedImage = imageIndex;
-                }
-            } else {
-                activeSwapchain_->presentCompletionUnknown[imageIndex] = true;
-                logError("vkQueuePresentKHR(release-after-fence-failure)", releaseResult);
-                if (isDeviceLostResult(static_cast<std::int32_t>(releaseResult),
-                                       static_cast<std::int32_t>(VK_ERROR_DEVICE_LOST))) {
-                    acquiredImageResourcesRetained_ = true;
-                    failTerminal("device-lost-during-fallback-present");
-                }
-            }
-            return {PresentOutcome::Error, true, static_cast<std::int32_t>(createResult)};
+            const PresentationOperationResult fallbackResult = finishPresent(releaseResult);
+            return maintenanceFenceFailureResult(
+                static_cast<std::int32_t>(createResult), fallbackResult);
         }
         // The pinned NDK exposes the EXT declaration. The KHR promotion uses the
         // same structure type and feature ABI; the selected device extension name
@@ -1180,39 +1303,7 @@ PresentationOperationResult VulkanRenderer::present(std::uint32_t frameSlot,
     }
 
     const VkResult result = vkQueuePresentKHR(presentQueue_, &presentInfo);
-    if (result == VK_SUCCESS || result == VK_SUBOPTIMAL_KHR) {
-        if (presentFence != VK_NULL_HANDLE) {
-            activeSwapchain_->presentComplete[imageIndex] = presentFence;
-            activeSwapchain_->presentCompletionUnknown[imageIndex] = false;
-        }
-        if (activeSwapchain_->firstPresentedImage ==
-            std::numeric_limits<std::uint32_t>::max()) {
-            activeSwapchain_->firstPresentedImage = imageIndex;
-        }
-        return {result == VK_SUCCESS ? PresentOutcome::Success : PresentOutcome::Suboptimal,
-                true, static_cast<std::int32_t>(result)};
-    }
-
-    if (presentFence != VK_NULL_HANDLE) {
-        activeSwapchain_->presentComplete[imageIndex] = presentFence;
-        activeSwapchain_->presentCompletionUnknown[imageIndex] = true;
-    } else {
-        activeSwapchain_->presentCompletionUnknown[imageIndex] = true;
-    }
-    presentResultUncertain_ = true;
-    if (isDeviceLostResult(static_cast<std::int32_t>(result),
-                           static_cast<std::int32_t>(VK_ERROR_DEVICE_LOST))) {
-        acquiredImageResourcesRetained_ = true;
-        failTerminal("device-lost-during-present");
-    }
-    if (result == VK_ERROR_OUT_OF_DATE_KHR) {
-        return {PresentOutcome::OutOfDate, true, static_cast<std::int32_t>(result)};
-    }
-    if (result == VK_ERROR_SURFACE_LOST_KHR) {
-        return {PresentOutcome::SurfaceLost, true, static_cast<std::int32_t>(result)};
-    }
-    logError("vkQueuePresentKHR", result);
-    return {PresentOutcome::Error, true, static_cast<std::int32_t>(result)};
+    return finishPresent(result);
 }
 
 bool VulkanRenderer::releaseAcquiredImage(std::uint32_t frameSlot,
@@ -1269,8 +1360,10 @@ bool VulkanRenderer::waitForPresentFence(SwapchainResources& swapchain,
     if (result != VK_SUCCESS) {
         if (result == VK_TIMEOUT) retirementWaitTimedOut_ = true;
         logError("vkWaitForFences(present-retirement)", result);
-        if (result == VK_ERROR_DEVICE_LOST) {
-            failTerminal("device-lost-waiting-present-fence");
+        if (result != VK_TIMEOUT) {
+            failTerminal(result == VK_ERROR_DEVICE_LOST
+                             ? "device-lost-waiting-present-fence"
+                             : "present-fence-retirement-unconfirmed");
         }
         return false;
     }
@@ -1298,6 +1391,9 @@ bool VulkanRenderer::waitForSwapchainRetirement(std::uint64_t generation) {
     if (renderWait != VK_SUCCESS) {
         if (renderWait == VK_TIMEOUT) retirementWaitTimedOut_ = true;
         logError("vkWaitForFences(retired-render-use)", renderWait);
+        if (renderWait != VK_TIMEOUT) {
+            failTerminal("retired-render-use-unconfirmed");
+        }
         return false;
     }
     for (std::uint32_t imageIndex = 0; imageIndex < activeSwapchain_->images.size(); ++imageIndex) {
@@ -1315,7 +1411,10 @@ void VulkanRenderer::setRetirementPath(const char* path) {
 bool VulkanRenderer::teardownSurface(bool terminalTeardown) {
     ready_.store(false, std::memory_order_release);
     fifoReady_.store(false, std::memory_order_release);
-    if (acquiredImageResourcesRetained_) return false;
+    if (acquiredImageResourcesRetained_) {
+        rendererProcessAdmission().requireRestartRequired();
+        return false;
+    }
     if (device_ != VK_NULL_HANDLE) {
         // This is a conventional queue/device idle teardown accommodation. It
         // is not a formal presentation-engine retirement proof.

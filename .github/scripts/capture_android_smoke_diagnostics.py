@@ -86,6 +86,17 @@ def bounded_bytes(contents: bytes, maximum: int, label: str) -> bytes:
     return contents[:first] + marker + contents[-last:]
 
 
+def instrumentation_logcat_artifact(
+    serial: str, command_status: str, contents: bytes, *, maximum: int = MAX_LOGCAT_BYTES
+) -> bytes:
+    """Bound the serialized log and its metadata together."""
+    prefix = f"selected_serial={serial}\ncommand={command_status}\n".encode()
+    if maximum <= len(prefix):
+        raise CollectionFailure("instrumentation logcat metadata exceeds its byte cap")
+    retained_log = bounded_bytes(contents, maximum - len(prefix), "instrumentation logcat")
+    return prefix + retained_log
+
+
 class BoundedOutputCapture:
     """Retain both ends of a process stream without buffering it in full."""
 
@@ -396,7 +407,7 @@ def capture_runtime(serial: str, output_dir: Path, metadata: list[str]) -> None:
         maximum=MAX_LOGCAT_BYTES,
     )
     (output_dir / "instrumentation-logcat.txt").write_bytes(
-        f"selected_serial={serial}\ncommand={logcat_status}\n".encode() + instrumentation_logcat
+        instrumentation_logcat_artifact(serial, logcat_status, instrumentation_logcat)
     )
 
 

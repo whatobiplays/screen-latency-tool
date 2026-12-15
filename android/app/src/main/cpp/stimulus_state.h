@@ -61,6 +61,8 @@ struct LifecycleInvalidationContext {
     std::uint64_t swapchainGeneration = 0;
     bool hasVulkanResult = false;
     std::int32_t vulkanResult = 0;
+    bool hasFallbackVulkanResult = false;
+    std::int32_t fallbackVulkanResult = 0;
 };
 
 // The coordinator records the failed stage with its Vulkan result when available.
@@ -68,6 +70,8 @@ struct PresentationOperationResult {
     PresentOutcome outcome = PresentOutcome::Success;
     bool hasVulkanResult = false;
     std::int32_t vulkanResult = 0;
+    bool hasFallbackVulkanResult = false;
+    std::int32_t fallbackVulkanResult = 0;
 };
 
 std::int64_t monotonicUptimeNanos();
@@ -114,6 +118,8 @@ bool gameActivityEventTimeToUptimeNanos(std::int64_t eventTimeNs,
 
 class StimulusState {
   public:
+using UptimeClock = std::function<std::int64_t()>;
+
     static constexpr int kButtonAKeyCode = 96;
     static constexpr int kGamepadSource = 0x00000401;
     static constexpr int kJoystickSource = 0x01000010;
@@ -122,6 +128,12 @@ class StimulusState {
     static constexpr std::size_t kRetainedAttemptSummaryCapacity = 4;
     static constexpr std::size_t kAttemptConfigurationLimit = 1024;
     static constexpr std::int64_t kReconciliationWindowMs = 500;
+    static constexpr std::int64_t kNanosecondsPerMillisecond = 1'000'000;
+    static constexpr std::int64_t kReconciliationWindowNs =
+        kReconciliationWindowMs * kNanosecondsPerMillisecond;
+
+// Production supplies a monotonic clock. Host tests can inject a controlled clock.
+explicit StimulusState(UptimeClock authoritativeClock = {});
 
     bool arm(std::uint64_t generation, std::int64_t armedAtUptimeNs, bool fifoReady,
              bool blackBaselinePresented,
@@ -136,22 +148,31 @@ class StimulusState {
     // Accepted down and up edges must have strictly increasing monotonic timestamps after arming.
     void acceptInput(const NativeKeyEvent& event);
     void acceptInput(const NativeKeyEvent& event, std::int64_t receivedAtUptimeNs);
-    bool acknowledge(std::uint64_t generation, std::uint64_t sequence);
+    bool acknowledge(std::uint64_t generation, std::uint64_t sequence,
+                     std::int64_t nowUptimeNs);
     bool finishUsb(std::uint64_t generation, bool succeeded,
                    std::int64_t completedAtUptimeMs);
-    bool closeInputIngressAfterDrain(std::uint64_t generation);
+    bool closeInputIngressAfterDrain(std::uint64_t generation,
+                                     std::int64_t nowUptimeNs);
     void invalidate(AttemptFailure failure,
                     const LifecycleInvalidationContext& context = {});
     bool invalidate(std::uint64_t generation, AttemptFailure failure,
                     const LifecycleInvalidationContext& context = {});
     // Revokes readiness and requires a newly presented black baseline before arming.
     void lifecycleChanged(const LifecycleInvalidationContext& context = {});
-    void advanceTime(std::int64_t nowUptimeMs);
+    void advanceTime(std::int64_t nowUptimeNs);
 
+    // Check the fixed USB reconciliation deadline before selecting a frame color.
     FrameSample sampleForFrame(std::int64_t sampledAtUptimeNs);
     void noteFrameResult(const FrameSample& sample,
                          std::int64_t submissionCallUptimeNs,
                          bool submitted, PresentOutcome presentation,
+                         const LifecycleInvalidationContext& context = {});
+    // Keep call-start diagnostics separate from the time the presentation call returns.
+    void noteFrameResult(const FrameSample& sample,
+                         std::int64_t submissionCallUptimeNs,
+                         bool submitted, PresentOutcome presentation,
+                         std::int64_t resultObservedAtUptimeNs,
                          const LifecycleInvalidationContext& context = {});
     AttemptSnapshot snapshot() const;
     std::size_t diagnosticEventCount() const;
@@ -192,6 +213,8 @@ class StimulusState {
             std::uint64_t swapchainGeneration = 0;
             bool hasVulkanResult = false;
             std::int32_t vulkanResult = 0;
+        bool hasFallbackVulkanResult = false;
+        std::int32_t fallbackVulkanResult = 0;
         };
 
         std::uint64_t generation = 0;
@@ -218,22 +241,26 @@ class StimulusState {
 
     bool isAttemptOpenLocked() const;
     bool readyForInputDrainLocked() const;
+    std::int64_t currentUptimeLocked(std::int64_t observedAtUptimeNs) const;
+    bool expireReconciliationLocked(std::int64_t nowUptimeNs);
     void invalidateLocked(AttemptFailure failure,
                           const LifecycleInvalidationContext& context = {});
     void recordLifecycleInvalidationLocked(const LifecycleInvalidationContext& context);
-    void trySealLocked();
+    void trySealLocked(std::int64_t nowUptimeNs);
     StimulusColor colorLocked() const;
     void appendInputDiagnosticLocked(const NativeKeyEvent& event, bool accepted,
                                      std::int64_t receivedAtUptimeNs);
     void appendFrameDiagnosticLocked(const FrameSample& sample,
                                      std::int64_t submissionCallUptimeNs,
-                                     bool submitted, PresentOutcome presentation);
+                                     bool submitted, PresentOutcome presentation,
+                                     bool acceptedTransitionEvidence);
     void retainCurrentSummaryLocked();
     void updateSummaryTerminalLocked();
     static void appendSummaryLocked(std::ostringstream& output,
                                     const AttemptSummary& summary);
 
     mutable std::mutex mutex_;
+    UptimeClock authoritativeClock_;
     AttemptPhase phase_ = AttemptPhase::Idle;
     AttemptFailure failure_ = AttemptFailure::None;
     std::uint64_t generation_ = 0;
@@ -247,7 +274,7 @@ class StimulusState {
     std::int64_t armedAtUptimeNs_ = 0;
     std::int64_t armedAtUptimeMs_ = 0;
     std::int64_t downAtUptimeNs_ = 0;
-    std::int64_t reconciliationDeadlineUptimeMs_ = 0;
+    std::int64_t reconciliationDeadlineUptimeNs_ = 0;
     int downDeviceId_ = 0;
     bool downSeen_ = false;
     bool upSeen_ = false;

@@ -167,6 +167,27 @@ class CaptureAndroidSmokeDiagnosticsTest(unittest.TestCase):
         self.assertIn(b"original bytes=262144", retained)
         self.assertTrue(retained.endswith(bytes([63]) * 90))
 
+    def test_instrumentation_logcat_artifact_respects_exact_total_cap(self):
+        prefix = b"selected_serial=emulator-5554\ncommand=ok\n"
+        content = b"x" * (256 - len(prefix))
+
+        artifact = DIAGNOSTICS.instrumentation_logcat_artifact(
+            "emulator-5554", "ok", content, maximum=256
+        )
+
+        self.assertEqual(len(artifact), 256)
+        self.assertTrue(artifact.startswith(prefix))
+
+    def test_instrumentation_logcat_artifact_marks_content_over_total_cap(self):
+        artifact = DIAGNOSTICS.instrumentation_logcat_artifact(
+            "emulator-5554", "ok", b"start\n" + b"x" * 4096 + b"\nassertion-tail", maximum=256
+        )
+
+        self.assertLessEqual(len(artifact), 256)
+        self.assertTrue(artifact.startswith(b"selected_serial=emulator-5554\ncommand=ok\n"))
+        self.assertIn(b"instrumentation logcat bounded; original bytes=", artifact)
+        self.assertTrue(artifact.endswith(b"assertion-tail"))
+
     def test_tree_discovery_limit_fails_closed_before_copying(self):
         source = self.root / "oversized-results"
         source.mkdir()

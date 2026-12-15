@@ -38,6 +38,7 @@ class VulkanRenderer final : public PresentationBackend {
     const char* maintenanceVariant() const;
     std::string lastRetirementPath() const;
     std::string configurationDiagnostics() const;
+    bool hasUnretiredResources() const;
 
     PresentationOperationResult waitForFrameSlot(std::uint32_t frameSlot) override;
     PresentationOperationResult acquire(std::uint32_t frameSlot,
@@ -117,13 +118,13 @@ class VulkanRenderer final : public PresentationBackend {
     bool windowRecreationPending_ = false;
     bool retirementWaitTimedOut_ = false;
     bool terminalFailure_ = false;
+    bool surfaceReplacementRequired_ = false;
     bool maintenancePresentFencesEnabled_ = false;
     bool maintenanceUsesKhrName_ = false;
     bool instanceMaintenanceKhrEnabled_ = false;
     bool instanceMaintenanceExtEnabled_ = false;
     bool properties2Enabled_ = false;
     bool surfaceCapabilities2Enabled_ = false;
-    bool presentResultUncertain_ = false;
     bool acquiredImageResourcesRetained_ = false;
     VulkanMaintenanceDiagnostics maintenanceDiagnostics_;
     std::uint64_t nextSwapchainGeneration_ = 0;

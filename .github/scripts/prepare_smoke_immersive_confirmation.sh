@@ -54,6 +54,11 @@ if [[ "${confirmation}" != "confirmed" ]]; then
   echo "Immersive confirmation setup could not be verified; refusing the smoke test." >&2
   exit 1
 fi
+boot_id_before="$(adb -s "${serial}" shell cat /proc/sys/kernel/random/boot_id | tr -d '\r')"
+if [[ ! "${boot_id_before}" =~ ^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$ ]]; then
+  echo "Emulator did not report a valid boot ID before confirmation reboot." >&2
+  exit 1
+fi
 
 # Restart SystemUI after the persistent setting is stored, then wait for Android to finish booting.
 adb -s "${serial}" reboot
@@ -73,6 +78,15 @@ if [[ "${boot_completed}" != "1" ]]; then
   echo "${serial} did not report completed boot within 120 seconds after confirmation setup." >&2
   exit 1
 fi
+boot_id_after="$(adb -s "${serial}" shell cat /proc/sys/kernel/random/boot_id | tr -d '\r')"
+if [[ ! "${boot_id_after}" =~ ^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$ ]]; then
+  echo "Emulator did not report a valid boot ID after confirmation reboot." >&2
+  exit 1
+fi
+if [[ "${boot_id_after}" == "${boot_id_before}" ]]; then
+  echo "Emulator boot ID did not change after immersive confirmation setup." >&2
+  exit 1
+fi
 
 verify_only_selected_emulator
 verify_selected_avd
@@ -88,3 +102,6 @@ printf 'smoke_api=%s\n' "${api}"
 printf 'smoke_abi=%s\n' "${abi}"
 printf 'smoke_immersive_confirmation=%s\n' "${confirmation}"
 printf 'smoke_system_boot_completed_after_confirmation=1\n'
+printf 'smoke_boot_id_before=%s\n' "${boot_id_before}"
+printf 'smoke_boot_id_after=%s\n' "${boot_id_after}"
+printf 'smoke_boot_epoch_changed=true\n'

@@ -1,5 +1,6 @@
 #include "native_runtime.h"
 #include "native_input_identity.h"
+#include "renderer_process_admission.h"
 
 #include <android/log.h>
 #include <android/input.h>
@@ -10,6 +11,7 @@
 
 #include <memory>
 #include <mutex>
+#include <utility>
 
 namespace screen_latency {
 namespace {
@@ -21,10 +23,9 @@ std::shared_ptr<NativeRuntime> runtimeInstance;
 std::atomic<bool> smokeModeRequested{false};
 #endif
 
-std::int64_t uptimeMillis() {
-    timespec now{};
-    if (clock_gettime(CLOCK_MONOTONIC, &now) != 0) return 0;
-    return static_cast<std::int64_t>(now.tv_sec) * 1000 + now.tv_nsec / 1'000'000;
+std::shared_ptr<NativeRuntime>& retainedRendererRuntime() {
+    static auto* runtime = new std::shared_ptr<NativeRuntime>();
+    return *runtime;
 }
 
 std::int64_t uptimeNanos() {
@@ -87,7 +88,7 @@ void NativeRuntime::run() {
             // the looper wake so already queued GameActivity events are validated
             // before the state machine closes ingress and seals the attempt.
             processInputBuffer();
-            stimulusState_.closeInputIngressAfterDrain(drainGeneration);
+            stimulusState_.closeInputIngressAfterDrain(drainGeneration, uptimeNanos());
         }
         drawScheduledFrame();
     }
@@ -100,23 +101,25 @@ void NativeRuntime::run() {
 bool NativeRuntime::armAttempt(std::uint64_t generation, std::int64_t armedAtUptimeNs,
                                std::uint64_t fixtureLifecycleGeneration,
                                std::uint64_t usbSessionGeneration) {
-    if (!renderer_.readyForArm() || !renderer_.fifoReady() ||
-        !stimulusState_.blackBaselinePresented()) {
-        return false;
-    }
-    if (!softwareSmokeMode_.load(std::memory_order_acquire) &&
-        (fixtureLifecycleGeneration == 0 || usbSessionGeneration == 0)) return false;
-    std::string presentationConfiguration = renderer_.configurationDiagnostics();
-    presentationConfiguration += "\nmaintenance=";
-    presentationConfiguration += renderer_.maintenanceVariant();
-    return stimulusState_.arm(generation, armedAtUptimeNs, renderer_.fifoReady(),
-                              stimulusState_.blackBaselinePresented(),
-                              fixtureLifecycleGeneration, usbSessionGeneration,
-                              presentationConfiguration);
+    return rendererProcessAdmission().tryArmWhileAdmitted([&]() {
+        if (!renderer_.readyForArm() || !renderer_.fifoReady() ||
+            !stimulusState_.blackBaselinePresented()) {
+            return false;
+        }
+        if (!softwareSmokeMode_.load(std::memory_order_acquire) &&
+            (fixtureLifecycleGeneration == 0 || usbSessionGeneration == 0)) return false;
+        std::string presentationConfiguration = renderer_.configurationDiagnostics();
+        presentationConfiguration += "\nmaintenance=";
+        presentationConfiguration += renderer_.maintenanceVariant();
+        return stimulusState_.arm(generation, armedAtUptimeNs, renderer_.fifoReady(),
+                                  stimulusState_.blackBaselinePresented(),
+                                  fixtureLifecycleGeneration, usbSessionGeneration,
+                                  presentationConfiguration);
+    });
 }
 
 bool NativeRuntime::acknowledgeSequence(std::uint64_t generation, std::uint64_t sequence) {
-    return stimulusState_.acknowledge(generation, sequence);
+    return stimulusState_.acknowledge(generation, sequence, uptimeNanos());
 }
 
 bool NativeRuntime::finishUsbAttempt(std::uint64_t generation, bool succeeded,
@@ -162,7 +165,7 @@ bool NativeRuntime::invalidateAttemptForGeneration(std::uint64_t generation) {
 }
 
 AttemptSnapshot NativeRuntime::attemptSnapshot() {
-    stimulusState_.advanceTime(uptimeMillis());
+    stimulusState_.advanceTime(uptimeNanos());
     return stimulusState_.snapshot();
 }
 
@@ -205,7 +208,8 @@ bool NativeRuntime::acknowledgeSoftwareSmokeForTest() {
 #if defined(SCREEN_LATENCY_TEST_SMOKE)
     if (!softwareSmokeMode_.load(std::memory_order_acquire)) return false;
     const AttemptSnapshot snapshot = stimulusState_.snapshot();
-    return snapshot.generation != 0 && stimulusState_.acknowledge(snapshot.generation, 1);
+    return snapshot.generation != 0 &&
+           stimulusState_.acknowledge(snapshot.generation, 1, uptimeNanos());
 #else
     return false;
 #endif
@@ -240,6 +244,10 @@ std::uint64_t NativeRuntime::successfulVulkanFrameCount() const {
 
 bool NativeRuntime::fifoReady() const {
     return renderer_.fifoReady();
+}
+
+bool NativeRuntime::hasUnretiredRendererResources() const {
+    return renderer_.hasUnretiredResources();
 }
 
 void NativeRuntime::handleAppCommand(android_app* app, std::int32_t command) {
@@ -513,9 +521,26 @@ bool softwareSmokeRequested() {
 }  // namespace screen_latency
 
 extern "C" void android_main(android_app* app) {
+    auto& admission = screen_latency::rendererProcessAdmission();
+    if (!admission.enterRuntime()) {
+        __android_log_print(ANDROID_LOG_ERROR, "ScreenLatencyGameActivity",
+                            "renderer_process_disposition=restart-required; runtime admission denied");
+        return;
+    }
     auto runtime = std::make_shared<screen_latency::NativeRuntime>(app);
     screen_latency::publishRuntime(runtime);
     runtime->setSoftwareSmokeMode(screen_latency::softwareSmokeRequested());
     runtime->run();
     screen_latency::publishRuntime(nullptr);
+    const bool retainedUnresolvedRendererOwner = runtime->hasUnretiredRendererResources();
+    if (retainedUnresolvedRendererOwner) {
+        auto& retained = screen_latency::retainedRendererRuntime();
+        if (!retained) retained = std::move(runtime);
+        __android_log_print(ANDROID_LOG_ERROR, "ScreenLatencyGameActivity",
+                            "renderer_process_disposition=restart-required; renderer owner retained");
+    }
+    runtime.reset();
+    admission.releaseRuntime(retainedUnresolvedRendererOwner
+                                ? screen_latency::RuntimeOwnerDisposition::RetainedUnresolved
+                                : screen_latency::RuntimeOwnerDisposition::Released);
 }

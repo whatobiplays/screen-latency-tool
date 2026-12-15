@@ -42,6 +42,7 @@ class NativeRuntime final : public std::enable_shared_from_this<NativeRuntime> {
     std::uint64_t softwareSmokeUpCount() const;
     std::uint64_t successfulVulkanFrameCount() const;
     bool fifoReady() const;
+    bool hasUnretiredRendererResources() const;
 
   private:
     static void handleAppCommand(android_app* app, std::int32_t command);
@@ -55,7 +56,7 @@ class NativeRuntime final : public std::enable_shared_from_this<NativeRuntime> {
     void drawScheduledFrame();
 
     android_app* app_;
-    StimulusState stimulusState_;
+    StimulusState stimulusState_{[] { return monotonicUptimeNanos(); }};
     VulkanRenderer renderer_;
     AChoreographer* choreographer_ = nullptr;
     std::atomic<bool> framePending_{false};

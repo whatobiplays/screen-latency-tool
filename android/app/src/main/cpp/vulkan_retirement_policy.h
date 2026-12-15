@@ -1,6 +1,9 @@
 #pragma once
 
+#include "stimulus_state.h"
+
 #include <cstdint>
+#include <utility>
 
 namespace screen_latency {
 
@@ -39,19 +42,100 @@ constexpr bool mayAttemptAcquiredImageRecovery(bool rendererTerminal) noexcept {
     return !rendererTerminal;
 }
 
+enum class PresentQueueDisposition {
+    Enqueued,
+    NotEnqueued,
+    DeviceLost,
+    Unknown,
+};
+
+constexpr PresentQueueDisposition classifyPresentQueueResult(
+    std::int32_t result, std::int32_t successResult, std::int32_t suboptimalResult,
+    std::int32_t outOfDateResult, std::int32_t surfaceLostResult,
+    std::int32_t fullscreenExclusiveLostResult, std::int32_t presentTimingQueueFullResult,
+    std::int32_t outOfHostMemoryResult, std::int32_t outOfDeviceMemoryResult,
+    std::int32_t deviceLostResult) noexcept {
+    if (result == deviceLostResult) return PresentQueueDisposition::DeviceLost;
+    if (result == outOfHostMemoryResult || result == outOfDeviceMemoryResult) {
+        return PresentQueueDisposition::NotEnqueued;
+    }
+    if (result == successResult || result == suboptimalResult || result == outOfDateResult ||
+        result == surfaceLostResult || result == fullscreenExclusiveLostResult ||
+        result == presentTimingQueueFullResult) {
+        return PresentQueueDisposition::Enqueued;
+    }
+    return PresentQueueDisposition::Unknown;
+}
+
+enum class PresentRecoveryPath {
+    WaitForPresentFence,
+    CoreDeferredRetirement,
+    RetainAcquiredImage,
+    RetainUncertainPresentation,
+};
+
+constexpr PresentRecoveryPath choosePresentRecoveryPath(
+    PresentQueueDisposition disposition, bool hasPresentFence) noexcept {
+    switch (disposition) {
+        case PresentQueueDisposition::Enqueued:
+            return hasPresentFence ? PresentRecoveryPath::WaitForPresentFence
+                                   : PresentRecoveryPath::CoreDeferredRetirement;
+        case PresentQueueDisposition::NotEnqueued:
+            return PresentRecoveryPath::RetainAcquiredImage;
+        case PresentQueueDisposition::DeviceLost:
+        case PresentQueueDisposition::Unknown:
+            return PresentRecoveryPath::RetainUncertainPresentation;
+    }
+    return PresentRecoveryPath::RetainUncertainPresentation;
+}
+
+// Vulkan does not define an output handle after a failed create call. Read the
+// output only after success so failed values can never become owned resources.
+template <typename FenceHandle, typename ReadOutput>
+FenceHandle takeFenceOutputOnSuccess(std::int32_t createResult,
+                                     std::int32_t successResult,
+                                     ReadOutput&& readOutput) {
+    if (createResult != successResult) return FenceHandle{};
+    return std::forward<ReadOutput>(readOutput)();
+}
+
+constexpr PresentationOperationResult maintenanceFenceFailureResult(
+    std::int32_t fenceCreateResult,
+    const PresentationOperationResult& fallbackPresentResult) noexcept {
+    // Fence creation failure invalidates this frame; keep the queue result separately.
+    return {PresentOutcome::Error, true, fenceCreateResult,
+            fallbackPresentResult.hasVulkanResult,
+            fallbackPresentResult.vulkanResult};
+}
+
+enum class PresentRetirementEvidence {
+    EveryQueuedPresentHasFence,
+    KnownQueuedPresentWithoutFence,
+    UnknownQueueResult,
+    PresentNotEnqueued,
+    DeviceLost,
+};
+
 enum class SwapchainRecreationPath {
     PresentFenceRetirement,
     CoreDeferredRetirement,
     SurfaceReplacement,
+    RetainAndFail,
 };
 
 constexpr SwapchainRecreationPath chooseSwapchainRecreationPath(
-    bool maintenancePresentFencesAvailable, bool presentResultUncertain,
-    std::uint32_t retiredGenerationCount) noexcept {
-    if (presentResultUncertain || retiredGenerationCount >= 1) {
+    bool maintenancePresentFencesAvailable, PresentRetirementEvidence evidence,
+    std::uint32_t retiredGenerationCount, bool surfaceReplacementRequired = false) noexcept {
+    if (evidence == PresentRetirementEvidence::UnknownQueueResult ||
+        evidence == PresentRetirementEvidence::PresentNotEnqueued ||
+        evidence == PresentRetirementEvidence::DeviceLost) {
+        return SwapchainRecreationPath::RetainAndFail;
+    }
+    if (surfaceReplacementRequired || retiredGenerationCount >= 1) {
         return SwapchainRecreationPath::SurfaceReplacement;
     }
-    return maintenancePresentFencesAvailable
+    return maintenancePresentFencesAvailable &&
+                   evidence == PresentRetirementEvidence::EveryQueuedPresentHasFence
                ? SwapchainRecreationPath::PresentFenceRetirement
                : SwapchainRecreationPath::CoreDeferredRetirement;
 }

@@ -3,6 +3,7 @@
 #include <sstream>
 #include <stdexcept>
 #include <time.h>
+#include <utility>
 
 namespace screen_latency {
 namespace {
@@ -24,6 +25,16 @@ std::int64_t monotonicUptimeNanos() {
     timespec now{};
     if (clock_gettime(CLOCK_MONOTONIC, &now) != 0) return 0;
     return static_cast<std::int64_t>(now.tv_sec) * 1'000'000'000 + now.tv_nsec;
+}
+
+StimulusState::StimulusState(UptimeClock authoritativeClock)
+    : authoritativeClock_(std::move(authoritativeClock)) {}
+
+std::int64_t StimulusState::currentUptimeLocked(
+    std::int64_t observedAtUptimeNs) const {
+    if (!authoritativeClock_) return observedAtUptimeNs;
+    const std::int64_t current = authoritativeClock_();
+    return current > 0 ? current : -1;
 }
 
 bool gameActivityEventTimeToUptimeNanos(std::int64_t eventTimeNs,
@@ -74,7 +85,7 @@ bool StimulusState::arm(std::uint64_t generation, std::int64_t armedAtUptimeNs,
     armedAtUptimeNs_ = armedAtUptimeNs;
     armedAtUptimeMs_ = armedAtUptimeNs / 1'000'000;
     downAtUptimeNs_ = 0;
-    reconciliationDeadlineUptimeMs_ = 0;
+    reconciliationDeadlineUptimeNs_ = 0;
     downDeviceId_ = 0;
     downSeen_ = false;
     upSeen_ = false;
@@ -145,10 +156,16 @@ void StimulusState::acceptInput(const NativeKeyEvent& event, std::int64_t receiv
         invalidateLocked(AttemptFailure::InvalidTimestamp);
         return;
     }
-    if (phase_ == AttemptPhase::Reconciling &&
-        receivedAtUptimeNs / 1'000'000 >= reconciliationDeadlineUptimeMs_) {
+    const std::int64_t currentUptimeNs = currentUptimeLocked(receivedAtUptimeNs);
+    if (currentUptimeNs < 0) {
         appendInputDiagnosticLocked(event, false, receivedAtUptimeNs);
-        invalidateLocked(AttemptFailure::ReconciliationTimedOut);
+        invalidateLocked(AttemptFailure::InvalidTimestamp);
+        return;
+    }
+    if (usbSucceeded_ && reconciliationDeadlineUptimeNs_ != 0 &&
+        currentUptimeNs >= reconciliationDeadlineUptimeNs_) {
+        appendInputDiagnosticLocked(event, false, receivedAtUptimeNs);
+        expireReconciliationLocked(currentUptimeNs);
         return;
     }
 
@@ -196,7 +213,7 @@ void StimulusState::acceptInput(const NativeKeyEvent& event, std::int64_t receiv
         }
         appendInputDiagnosticLocked(event, true, receivedAtUptimeNs);
         upSeen_ = true;
-        trySealLocked();
+        trySealLocked(currentUptimeNs);
         return;
     }
 
@@ -204,10 +221,18 @@ void StimulusState::acceptInput(const NativeKeyEvent& event, std::int64_t receiv
     invalidateLocked(AttemptFailure::InvalidInput);
 }
 
-bool StimulusState::acknowledge(std::uint64_t generation, std::uint64_t sequence) {
+bool StimulusState::acknowledge(std::uint64_t generation, std::uint64_t sequence,
+                                std::int64_t observedAtUptimeNs) {
     std::lock_guard<std::mutex> guard(mutex_);
     if (generation == 0 || generation != generation_) return false;
-    if (sequence == 0 || !isAttemptOpenLocked()) {
+    if (!isAttemptOpenLocked()) return false;
+    const std::int64_t currentUptimeNs = currentUptimeLocked(observedAtUptimeNs);
+    if (observedAtUptimeNs < 0 || currentUptimeNs < 0) {
+        invalidateLocked(AttemptFailure::InvalidTimestamp);
+        return false;
+    }
+    if (expireReconciliationLocked(currentUptimeNs)) return false;
+    if (sequence == 0) {
         invalidateLocked(AttemptFailure::InvalidAcknowledgement);
         return false;
     }
@@ -232,7 +257,7 @@ bool StimulusState::acknowledge(std::uint64_t generation, std::uint64_t sequence
     bindAcknowledgement(frameDiagnosticEvents_);
     phase_ = usbSucceeded_ ? AttemptPhase::Reconciling : AttemptPhase::Active;
     currentAttemptSummary_.phase = phase_;
-    trySealLocked();
+    trySealLocked(currentUptimeNs);
     return true;
 }
 
@@ -240,6 +265,24 @@ bool StimulusState::finishUsb(std::uint64_t generation, bool succeeded,
                               std::int64_t completedAtUptimeMs) {
     std::lock_guard<std::mutex> guard(mutex_);
     if (generation == 0 || generation != generation_ || !isAttemptOpenLocked()) return false;
+    const std::int64_t maximumCompletionUptimeMs =
+        (std::numeric_limits<std::int64_t>::max() - kReconciliationWindowNs) /
+        kNanosecondsPerMillisecond;
+    if (completedAtUptimeMs < 0 || completedAtUptimeMs > maximumCompletionUptimeMs) {
+        invalidateLocked(AttemptFailure::InvalidTimestamp);
+        return false;
+    }
+    if (usbSucceeded_) {
+        const std::int64_t observedAtUptimeNs =
+            completedAtUptimeMs * kNanosecondsPerMillisecond;
+        const std::int64_t currentUptimeNs = currentUptimeLocked(observedAtUptimeNs);
+        if (currentUptimeNs < 0) {
+            invalidateLocked(AttemptFailure::InvalidTimestamp);
+        } else {
+            expireReconciliationLocked(currentUptimeNs);
+        }
+        return false;
+    }
     if (completedAtUptimeMs < armedAtUptimeMs_) {
         invalidateLocked(AttemptFailure::InvalidTimestamp);
         return false;
@@ -248,30 +291,33 @@ bool StimulusState::finishUsb(std::uint64_t generation, bool succeeded,
         invalidateLocked(AttemptFailure::UsbFailed);
         return false;
     }
-    if (completedAtUptimeMs < 0 ||
-        completedAtUptimeMs > std::numeric_limits<std::int64_t>::max() -
-                                  kReconciliationWindowMs) {
-        invalidateLocked(AttemptFailure::InvalidTimestamp);
-        return false;
-    }
     usbSucceeded_ = true;
-    reconciliationDeadlineUptimeMs_ = completedAtUptimeMs + kReconciliationWindowMs;
+    const std::int64_t completedAtUptimeNs =
+        completedAtUptimeMs * kNanosecondsPerMillisecond;
+    reconciliationDeadlineUptimeNs_ = completedAtUptimeNs + kReconciliationWindowNs;
     if (acknowledgedSequence_ != 0) phase_ = AttemptPhase::Reconciling;
     currentAttemptSummary_.phase = phase_;
-    trySealLocked();
+    trySealLocked(completedAtUptimeNs);
     return true;
 }
 
-bool StimulusState::closeInputIngressAfterDrain(std::uint64_t generation) {
+bool StimulusState::closeInputIngressAfterDrain(std::uint64_t generation,
+                                               std::int64_t observedAtUptimeNs) {
     std::lock_guard<std::mutex> guard(mutex_);
     if (generation == 0 || generation != generation_) return false;
     if (!isAttemptOpenLocked()) return false;
+    const std::int64_t currentUptimeNs = currentUptimeLocked(observedAtUptimeNs);
+    if (observedAtUptimeNs < 0 || currentUptimeNs < 0) {
+        invalidateLocked(AttemptFailure::InvalidTimestamp);
+        return false;
+    }
+    if (expireReconciliationLocked(currentUptimeNs)) return false;
     if (!readyForInputDrainLocked()) {
         invalidateLocked(AttemptFailure::InputDrainBeforeReady);
         return false;
     }
     inputIngressOpen_ = false;
-    trySealLocked();
+    trySealLocked(currentUptimeNs);
     return phase_ == AttemptPhase::Sealed;
 }
 
@@ -315,26 +361,28 @@ void StimulusState::lifecycleChanged(const LifecycleInvalidationContext& context
     blackBaselinePresented_ = false;
 }
 
-void StimulusState::advanceTime(std::int64_t nowUptimeMs) {
+void StimulusState::advanceTime(std::int64_t nowUptimeNs) {
     std::lock_guard<std::mutex> guard(mutex_);
-    if (phase_ != AttemptPhase::Reconciling || reconciliationDeadlineUptimeMs_ == 0 ||
-        nowUptimeMs < 0) return;
-    trySealLocked();
-    if (phase_ != AttemptPhase::Reconciling || nowUptimeMs < reconciliationDeadlineUptimeMs_) return;
-    if (!downSeen_ || !upSeen_) {
-        invalidateLocked(AttemptFailure::ReconciliationTimedOut);
-    } else if (!whitePresented_) {
-        invalidateLocked(AttemptFailure::MissingWhitePresentation);
-    } else if (!blackPresentedAfterWhite_) {
-        invalidateLocked(AttemptFailure::MissingBlackPresentation);
-    } else if (inputIngressOpen_) {
-        invalidateLocked(AttemptFailure::ReconciliationTimedOut);
+    if (!isAttemptOpenLocked()) return;
+    const std::int64_t currentUptimeNs = currentUptimeLocked(nowUptimeNs);
+    if (currentUptimeNs < 0) {
+        invalidateLocked(AttemptFailure::InvalidTimestamp);
+        return;
     }
+    if (!expireReconciliationLocked(currentUptimeNs)) trySealLocked(currentUptimeNs);
 }
 
 FrameSample StimulusState::sampleForFrame(std::int64_t sampledAtUptimeNs) {
     std::lock_guard<std::mutex> guard(mutex_);
     ++frameNumber_;
+    if (isAttemptOpenLocked()) {
+        const std::int64_t currentUptimeNs = currentUptimeLocked(sampledAtUptimeNs);
+        if (sampledAtUptimeNs < 0 || currentUptimeNs < 0) {
+            invalidateLocked(AttemptFailure::InvalidTimestamp);
+        } else {
+            expireReconciliationLocked(currentUptimeNs);
+        }
+    }
     const bool open = isAttemptOpenLocked();
     return FrameSample{
         open ? generation_ : 0,
@@ -348,11 +396,23 @@ void StimulusState::noteFrameResult(const FrameSample& sample,
                                     std::int64_t submissionCallUptimeNs,
                                     bool submitted, PresentOutcome presentation,
                                     const LifecycleInvalidationContext& context) {
+    noteFrameResult(sample, submissionCallUptimeNs, submitted, presentation,
+                    submissionCallUptimeNs, context);
+}
+
+void StimulusState::noteFrameResult(const FrameSample& sample,
+                                    std::int64_t submissionCallUptimeNs,
+                                    bool submitted, PresentOutcome presentation,
+                                    std::int64_t resultObservedAtUptimeNs,
+                                    const LifecycleInvalidationContext& context) {
     std::lock_guard<std::mutex> guard(mutex_);
-    if (sample.attemptGeneration != 0 && sample.attemptGeneration == generation_) {
-        appendFrameDiagnosticLocked(sample, submissionCallUptimeNs, submitted, presentation);
-    }
+    const bool currentAttemptSample = sample.attemptGeneration != 0 &&
+                                      sample.attemptGeneration == generation_;
     if (!submitted || presentation != PresentOutcome::Success) {
+        if (currentAttemptSample) {
+            appendFrameDiagnosticLocked(sample, submissionCallUptimeNs, submitted,
+                                        presentation, false);
+        }
         if (isAttemptOpenLocked()) {
             invalidateLocked(AttemptFailure::LifecycleChanged, context);
         }
@@ -362,8 +422,35 @@ void StimulusState::noteFrameResult(const FrameSample& sample,
         if (sample.color == StimulusColor::Black) blackBaselinePresented_ = true;
         return;
     }
-    if (sample.attemptGeneration != generation_ || !isAttemptOpenLocked()) return;
+    if (!currentAttemptSample) return;
+    if (!isAttemptOpenLocked()) {
+        appendFrameDiagnosticLocked(sample, submissionCallUptimeNs, submitted,
+                                    presentation, false);
+        return;
+    }
+    if (resultObservedAtUptimeNs < 0 ||
+        resultObservedAtUptimeNs < submissionCallUptimeNs) {
+        appendFrameDiagnosticLocked(sample, submissionCallUptimeNs, submitted,
+                                    presentation, false);
+        invalidateLocked(AttemptFailure::InvalidTimestamp);
+        return;
+    }
+    const std::int64_t currentUptimeNs =
+        currentUptimeLocked(resultObservedAtUptimeNs);
+    if (currentUptimeNs < 0) {
+        appendFrameDiagnosticLocked(sample, submissionCallUptimeNs, submitted,
+                                    presentation, false);
+        invalidateLocked(AttemptFailure::InvalidTimestamp);
+        return;
+    }
+    if (expireReconciliationLocked(currentUptimeNs)) {
+        appendFrameDiagnosticLocked(sample, submissionCallUptimeNs, submitted,
+                                    presentation, false);
+        return;
+    }
 
+    appendFrameDiagnosticLocked(sample, submissionCallUptimeNs, submitted,
+                                presentation, true);
     ++successfulFrames_;
     if (sample.color == StimulusColor::White && downSeen_) {
         whitePresented_ = true;
@@ -372,7 +459,7 @@ void StimulusState::noteFrameResult(const FrameSample& sample,
                sample.frameNumber > whiteFrameNumber_) {
         blackPresentedAfterWhite_ = true;
     }
-    trySealLocked();
+    trySealLocked(currentUptimeNs);
 }
 
 AttemptSnapshot StimulusState::snapshot() const {
@@ -482,6 +569,23 @@ bool StimulusState::readyForInputDrainLocked() const {
            downSeen_ && upSeen_ && whitePresented_ && blackPresentedAfterWhite_;
 }
 
+bool StimulusState::expireReconciliationLocked(std::int64_t nowUptimeNs) {
+    if (!usbSucceeded_ || reconciliationDeadlineUptimeNs_ == 0 || nowUptimeNs < 0 ||
+        nowUptimeNs < reconciliationDeadlineUptimeNs_) {
+        return false;
+    }
+    if (!downSeen_ || !upSeen_) {
+        invalidateLocked(AttemptFailure::ReconciliationTimedOut);
+    } else if (!whitePresented_) {
+        invalidateLocked(AttemptFailure::MissingWhitePresentation);
+    } else if (!blackPresentedAfterWhite_) {
+        invalidateLocked(AttemptFailure::MissingBlackPresentation);
+    } else {
+        invalidateLocked(AttemptFailure::ReconciliationTimedOut);
+    }
+    return true;
+}
+
 void StimulusState::invalidateLocked(AttemptFailure failure,
                                      const LifecycleInvalidationContext& context) {
     if (!isAttemptOpenLocked()) return;
@@ -506,9 +610,17 @@ void StimulusState::recordLifecycleInvalidationLocked(
     first.swapchainGeneration = context.swapchainGeneration;
     first.hasVulkanResult = context.hasVulkanResult;
     first.vulkanResult = context.vulkanResult;
+    first.hasFallbackVulkanResult = context.hasFallbackVulkanResult;
+    first.fallbackVulkanResult = context.fallbackVulkanResult;
 }
 
-void StimulusState::trySealLocked() {
+void StimulusState::trySealLocked(std::int64_t nowUptimeNs) {
+    const std::int64_t currentUptimeNs = currentUptimeLocked(nowUptimeNs);
+    if (currentUptimeNs < 0) {
+        invalidateLocked(AttemptFailure::InvalidTimestamp);
+        return;
+    }
+    if (expireReconciliationLocked(currentUptimeNs)) return;
     if (!readyForInputDrainLocked() || inputIngressOpen_) {
         return;
     }
@@ -568,7 +680,8 @@ void StimulusState::appendInputDiagnosticLocked(const NativeKeyEvent& event, boo
 void StimulusState::appendFrameDiagnosticLocked(const FrameSample& sample,
                                                  std::int64_t submissionCallUptimeNs,
                                                  bool submitted,
-                                                 PresentOutcome presentation) {
+                                                 PresentOutcome presentation,
+                                                 bool acceptedTransitionEvidence) {
     if (frameDiagnosticEvents_.size() == kDiagnosticEventCapacity) {
         frameDiagnosticEvents_.pop_front();
         ++droppedDiagnosticEvents_;
@@ -595,7 +708,8 @@ void StimulusState::appendFrameDiagnosticLocked(const FrameSample& sample,
         presentation,
     });
     const DiagnosticRecord& record = frameDiagnosticEvents_.back();
-    if (record.generation != currentAttemptSummary_.generation || !submitted ||
+    if (!acceptedTransitionEvidence ||
+        record.generation != currentAttemptSummary_.generation || !submitted ||
         presentation != PresentOutcome::Success) return;
     if (record.sampledColor == StimulusColor::White && downSeen_ &&
         !currentAttemptSummary_.hasWhiteTransitionFrame) {
@@ -646,6 +760,12 @@ void StimulusState::appendSummaryLocked(std::ostringstream& output,
                << " vulkan_result=";
         if (invalidation.hasVulkanResult) {
             output << invalidation.vulkanResult;
+        } else {
+            output << "none";
+        }
+        output << " fallback_vulkan_result=";
+        if (invalidation.hasFallbackVulkanResult) {
+            output << invalidation.fallbackVulkanResult;
         } else {
             output << "none";
         }
@@ -719,6 +839,8 @@ PresentOutcome FrameCoordinator::draw(PresentationBackend& backend, StimulusStat
             backend.swapchainGeneration(),
             result.hasVulkanResult,
             result.vulkanResult,
+            result.hasFallbackVulkanResult,
+            result.fallbackVulkanResult,
         };
     };
 
@@ -772,13 +894,16 @@ PresentOutcome FrameCoordinator::draw(PresentationBackend& backend, StimulusStat
     }
     const PresentationOperationResult presented =
         backend.present(currentFrameSlot_, imageIndex);
+    const std::int64_t resultObservedAtUptimeNs = backend.monotonicUptimeNanos();
     if (presented.outcome == PresentOutcome::Success) {
-        state.noteFrameResult(sample, submissionCallUptimeNs, true, presented.outcome);
+        state.noteFrameResult(sample, submissionCallUptimeNs, true, presented.outcome,
+                              resultObservedAtUptimeNs);
     } else {
         const LifecycleInvalidationContext context =
             invalidationContext(LifecycleInvalidationOrigin::VulkanPresent, presented);
         state.noteFrameResult(
-            sample, submissionCallUptimeNs, true, presented.outcome, context);
+            sample, submissionCallUptimeNs, true, presented.outcome,
+            resultObservedAtUptimeNs, context);
         state.lifecycleChanged(context);
     }
     currentFrameSlot_ = (currentFrameSlot_ + 1) % frameSlotCount_;

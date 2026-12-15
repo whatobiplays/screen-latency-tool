@@ -29,6 +29,7 @@ check-markdown:
 check-validation-tests:
 	$(NODE) --test scripts/check-markdown.test.mjs scripts/validation.test.mjs scripts/optical-cam.test.mjs
 	python3 -m unittest discover -s .github/scripts -p 'test_capture_android_smoke_diagnostics.py'
+	python3 -m unittest discover -s .github/scripts -p 'test_prepare_smoke_immersive_confirmation.py'
 
 # Requires PlatformIO Core 6.1.18; packages are pinned in firmware/platformio.ini.
 PLATFORMIO ?= pio

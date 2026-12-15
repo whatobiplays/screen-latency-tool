@@ -271,6 +271,10 @@ class GameActivitySmokeTest {
             assertTrue("No successful Vulkan FIFO frames were observed", finalSnapshot.successfulVulkanFrameCount > 0L)
             scenario.onActivity { activity ->
                 val diagnostics = activity.softwareSmokeDiagnosticsForTest()
+                val acceptedInputProvenance = diagnostics.lineSequence()
+                    .filter { it.startsWith("summary_input_down ") || it.startsWith("summary_input_up ") }
+                    .joinToString("; ")
+                Log.i(SMOKE_TEST_LOG_TAG, "native_input_provenance=$acceptedInputProvenance")
                 assertTrue("Native input diagnostics were not retained", diagnostics.contains("input event_uptime_ns="))
                 assertTrue("Native frame sampling diagnostics were not retained", diagnostics.contains("sample_uptime_ns="))
                 assertTrue("Native presentation result was not retained", diagnostics.contains("presentation=success"))
@@ -278,6 +282,20 @@ class GameActivitySmokeTest {
                 assertTrue("Android display mode was not exposed", diagnostics.contains("android_display_mode="))
                 assertTrue("Vulkan retirement path was not exposed", diagnostics.contains("renderer_retirement_path="))
                 assertTrue("Pre-ack input was not bound to the delayed ACK", diagnostics.contains("sequence=1 input event_uptime_ns="))
+                val acceptedDown = diagnostics.lineSequence().firstOrNull {
+                    it.startsWith("summary_input_down ")
+                }
+                val acceptedUp = diagnostics.lineSequence().firstOrNull {
+                    it.startsWith("summary_input_up ")
+                }
+                assertTrue(
+                    "Native down-event system provenance was not preserved: $acceptedDown",
+                    acceptedDown?.contains("from_system=true") == true,
+                )
+                assertTrue(
+                    "Native release-event system provenance was not preserved: $acceptedUp",
+                    acceptedUp?.contains("from_system=true") == true,
+                )
             }
 
             val idleBlackBaselineRestored = waitUntil(scenario) { snapshot ->

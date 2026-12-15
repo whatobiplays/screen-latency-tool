@@ -13,7 +13,6 @@ inline NativeInputIdentity applySoftwareSmokeIdentityOverride(
 #if defined(SCREEN_LATENCY_TEST_SMOKE)
     if (requested) {
         if (identity.deviceId <= 0) identity.deviceId = 1;
-        identity.fromSystem = true;
         identity.fixtureAssociated = true;
     }
 #else
