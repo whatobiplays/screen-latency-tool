@@ -12,6 +12,7 @@ import androidx.test.core.app.ActivityScenario
 import androidx.test.core.app.ApplicationProvider
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
+import java.io.ByteArrayOutputStream
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -85,10 +86,11 @@ class GameActivitySmokeTest {
             assertTrue("Vulkan FIFO rendering did not become ready", waitUntil(scenario) { snapshot ->
                 snapshot.available && snapshot.fifoReady && snapshot.successfulVulkanFrameCount > 0L
             })
-            assertTrue(
-                "GameActivity window did not receive input focus",
-                waitForWindowFocus(scenario),
-            )
+            val windowFocused = waitForWindowFocus(scenario)
+            if (!windowFocused) {
+                runCatching { logWindowFocusOwnerObservation(automation) }
+            }
+            assertTrue("GameActivity window did not receive input focus", windowFocused)
             scenario.onActivity { activity ->
                 assertTrue("Software smoke mode could not enter fullscreen", activity.startSoftwareSmokeForTest())
             }
@@ -573,6 +575,45 @@ class GameActivitySmokeTest {
             .bufferedReader()
             .use { it.readText().trim() }
 
+    /**
+     * Records only WindowManager and InputDispatcher focus fields after the existing focus check fails.
+     * Shell timeouts, field filters, and a byte cap bound this failure-only observation.
+     */
+    private fun logWindowFocusOwnerObservation(automation: android.app.UiAutomation) {
+        val startedAtElapsedRealtimeNs = SystemClock.elapsedRealtimeNanos()
+        val output = runCatching { boundedFocusOwnerOutput(automation) }
+            .getOrElse { "capture_unavailable" }
+        val finishedAtElapsedRealtimeNs = SystemClock.elapsedRealtimeNanos()
+        val fields = output.lineSequence()
+            .map { it.trim() }
+            .filter { it.isNotEmpty() }
+            .take(MAX_FOCUS_OWNER_LINES)
+            .joinToString("|") { line -> line.take(MAX_FOCUS_OWNER_LINE_CHARS) }
+            .ifEmpty { "no_matching_focus_fields" }
+        Log.w(
+            SMOKE_TEST_LOG_TAG,
+            "window_focus_owner_observation start_elapsed_realtime_ns=$startedAtElapsedRealtimeNs " +
+                "finish_elapsed_realtime_ns=$finishedAtElapsedRealtimeNs fields=$fields",
+        )
+    }
+
+    private fun boundedFocusOwnerOutput(automation: android.app.UiAutomation): String {
+        val input = ParcelFileDescriptor.AutoCloseInputStream(
+            automation.executeShellCommand(FOCUS_OWNER_OBSERVATION_COMMAND),
+        )
+        return input.use { stream ->
+            val output = ByteArrayOutputStream()
+            val buffer = ByteArray(256)
+            while (output.size() < MAX_FOCUS_OWNER_OUTPUT_BYTES) {
+                val bytesToRead = minOf(buffer.size, MAX_FOCUS_OWNER_OUTPUT_BYTES - output.size())
+                val bytesRead = stream.read(buffer, 0, bytesToRead)
+                if (bytesRead <= 0) break
+                output.write(buffer, 0, bytesRead)
+            }
+            output.toString(Charsets.UTF_8.name()).trim()
+        }
+    }
+
     private fun gamepadEvent(downTime: Long, eventTime: Long, action: Int): KeyEvent =
         KeyEvent(
             downTime,
@@ -721,6 +762,17 @@ class GameActivitySmokeTest {
     companion object {
         private const val UNCONFIRMED_START_ONLY_ARGUMENT = "unconfirmed_start_only"
         private const val SMOKE_TEST_LOG_TAG = "GameActivitySmokeTest"
+        private const val FOCUS_OWNER_OBSERVATION_COMMAND =
+            "sh -c 'printf \"window_manager\\n\"; " +
+                "dumpsys -t 1 window windows 2>/dev/null | " +
+                "grep -E -m 4 \\\"mCurrentFocus|mFocusedApp|mFocusedWindow\\\" | cut -c1-240; " +
+                "printf \"input_dispatcher\\n\"; " +
+                "dumpsys -t 1 input 2>/dev/null | " +
+                "grep -E -i -A 1 -m 4 \\\"focusedwindows|focusedapplications|focusedwindow|focusedapplication\\\" " +
+                "| cut -c1-240'"
+        private const val MAX_FOCUS_OWNER_OUTPUT_BYTES = 2048
+        private const val MAX_FOCUS_OWNER_LINES = 16
+        private const val MAX_FOCUS_OWNER_LINE_CHARS = 240
         private const val IMMERSIVE_MODE_CONFIRMATION_SETTING = "immersive_mode_confirmations"
         private const val IMMERSIVE_MODE_CONFIRMATION_CONFIRMED = "confirmed"
         private const val LOCAL_API_36_ARM64_AVD = "screen-latency-api36-arm64"

@@ -399,6 +399,13 @@ capture_confirmation() {
 serial="${ANDROID_SERIAL:-}"
 SETUP_FAILURE_REASON=unspecified
 POST_REBOOT_SETTING_OBSERVED=false
+test_expire_before_boot_property="${SMOKE_SETUP_TEST_EXPIRE_BEFORE_BOOT_PROPERTY:-0}"
+if [[ -n "${SMOKE_SETUP_TEST_EXPIRE_BEFORE_BOOT_PROPERTY:-}" && "${SMOKE_SETUP_TEST_MODE:-}" != 1 ]]; then
+  fail_setup test_expiry_flag_outside_test_mode "The boot-expiry test flag requires test mode."
+fi
+if [[ "${SMOKE_SETUP_TEST_MODE:-}" == 1 && ! "${test_expire_before_boot_property}" =~ ^[01]$ ]]; then
+  fail_setup invalid_test_expiry_flag "The boot-expiry test flag must be zero or one."
+fi
 boot_wait_timeout_seconds=120
 # Bound individual ADB commands separately from the overall boot-readiness deadline.
 ADB_COMMAND_TIMEOUT_SECONDS=10
@@ -543,7 +550,7 @@ while true; do
   fi
 
   if [[ "${get_state_status}" == 0 && "${get_state_class}" == online ]]; then
-    if [[ "${SMOKE_SETUP_TEST_MODE:-}" == 1 && "${SMOKE_SETUP_TEST_EXPIRE_BEFORE_BOOT_PROPERTY:-}" == 1 ]]; then
+    if [[ "${SMOKE_SETUP_TEST_MODE:-}" == 1 && "${test_expire_before_boot_property}" == 1 ]]; then
       # Exercise the deadline boundary after transport becomes online.
       boot_wait_deadline_ns=$(( $(monotonic_ns) - 1 ))
       record boot_wait_deadline_monotonic_ns "${boot_wait_deadline_ns}"
@@ -599,7 +606,12 @@ while true; do
   fi
   remaining_ns=$((boot_wait_deadline_ns - $(monotonic_ns)))
   if ((remaining_ns <= 0)); then break; fi
-  sleep "${boot_poll_interval_seconds}"
+  # Do not request a poll sleep longer than the remaining monotonic boot deadline.
+  sleep_interval_ns=$((boot_poll_interval_seconds * 1000000000))
+  sleep_ns="${remaining_ns}"
+  if ((sleep_ns > sleep_interval_ns)); then sleep_ns="${sleep_interval_ns}"; fi
+  sleep_duration="$(printf '%d.%09d' "$((sleep_ns / 1000000000))" "$((sleep_ns % 1000000000))")"
+  sleep "${sleep_duration}"
 done
 boot_wait_finished="$(monotonic_ns)"
 record boot_wait_started_monotonic_ns "${boot_wait_started}"

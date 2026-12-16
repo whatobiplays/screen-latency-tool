@@ -1,5 +1,6 @@
 import json
 import os
+import shutil
 import subprocess
 import tempfile
 import textwrap
@@ -35,6 +36,9 @@ class PrepareSmokeImmersiveConfirmationTest(unittest.TestCase):
         boot_poll_interval_test_seconds=None,
         boot_poll_attempt_test_limit=None,
         expire_before_boot_property_test=False,
+        expire_before_boot_property_test_value=None,
+        expire_flag_without_test_mode=None,
+        capture_sleep_requests=False,
     ):
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
@@ -65,7 +69,12 @@ class PrepareSmokeImmersiveConfirmationTest(unittest.TestCase):
                         category = "reboot"
                     elif command == ["emu", "avd", "name"]:
                         category = "avd_name"
-                    elif command[:1] == ["shell"] and command[1:] == ["settings", "--user", "0", "put", "secure", "immersive_mode_confirmations", "confirmed"]:
+                    elif (
+                        command[:3] == ["shell", "settings", "--user"]
+                        and len(command) == 8
+                        and command[3].isdigit()
+                        and command[4:] == ["put", "secure", "immersive_mode_confirmations", "confirmed"]
+                    ):
                         category = "setting_write"
                     else:
                         category = "targeted"
@@ -119,10 +128,22 @@ class PrepareSmokeImmersiveConfirmationTest(unittest.TestCase):
                                 values = os.environ["FAKE_BOOT_COMPLETED_VALUES"].split(",")
                                 index = state["boot_property_reads"] - 1
                                 print(values[min(index, len(values) - 1)])
-                        elif shell == ["settings", "--user", "0", "get", "secure", "immersive_mode_confirmations"]:
-                            print(state["setting"])
-                        elif shell == ["settings", "--user", "0", "put", "secure", "immersive_mode_confirmations", "confirmed"]:
-                            state["setting"] = os.environ["FAKE_SETTING_AFTER_WRITE"]
+                        elif (
+                            shell[:2] == ["settings", "--user"]
+                            and len(shell) == 6
+                            and shell[2].isdigit()
+                            and shell[3:] == ["get", "secure", "immersive_mode_confirmations"]
+                        ):
+                            user_settings = state.setdefault("settings_by_user", {})
+                            print(user_settings.get(shell[2], os.environ["FAKE_INITIAL_SETTING"]))
+                        elif (
+                            shell[:2] == ["settings", "--user"]
+                            and len(shell) == 7
+                            and shell[2].isdigit()
+                            and shell[3:] == ["put", "secure", "immersive_mode_confirmations", "confirmed"]
+                        ):
+                            user_settings = state.setdefault("settings_by_user", {})
+                            user_settings[shell[2]] = os.environ["FAKE_SETTING_AFTER_WRITE"]
                         elif shell == ["cat", "/proc/sys/kernel/random/boot_id"]:
                             index = state["boot_reads"]
                             values = os.environ["FAKE_BOOT_IDS"].split(",")
@@ -153,12 +174,14 @@ class PrepareSmokeImmersiveConfirmationTest(unittest.TestCase):
                     "boot_state_reads": 0,
                     "boot_property_reads": 0,
                     "user_reads": 0,
-                    "setting": initial_setting,
+                    "settings_by_user": {},
                 }
             ),
             encoding="utf-8",
         )
         environment = os.environ.copy()
+        environment.pop("SMOKE_SETUP_TEST_MODE", None)
+        environment.pop("SMOKE_SETUP_TEST_EXPIRE_BEFORE_BOOT_PROPERTY", None)
         environment.update(
             {
                 "ANDROID_SERIAL": "emulator-5554",
@@ -169,6 +192,7 @@ class PrepareSmokeImmersiveConfirmationTest(unittest.TestCase):
                 "FAKE_BOOT_IDS": ",".join(boot_ids),
                 "FAKE_CURRENT_USERS": ",".join(current_users),
                 "FAKE_SETTING_AFTER_WRITE": setting_after_write,
+                "FAKE_INITIAL_SETTING": initial_setting,
                 "FAKE_DEVICE_INVENTORY": "|".join(device_inventory),
                 "FAKE_AVD_NAME": avd_name,
                 "FAKE_BOOT_STATE_FAILURES": str(boot_state_failures),
@@ -200,6 +224,39 @@ class PrepareSmokeImmersiveConfirmationTest(unittest.TestCase):
         if expire_before_boot_property_test:
             environment["SMOKE_SETUP_TEST_MODE"] = "1"
             environment["SMOKE_SETUP_TEST_EXPIRE_BEFORE_BOOT_PROPERTY"] = "1"
+        if expire_before_boot_property_test_value is not None:
+            environment["SMOKE_SETUP_TEST_MODE"] = "1"
+            environment["SMOKE_SETUP_TEST_EXPIRE_BEFORE_BOOT_PROPERTY"] = str(
+                expire_before_boot_property_test_value
+            )
+        if expire_flag_without_test_mode is not None:
+            environment["SMOKE_SETUP_TEST_EXPIRE_BEFORE_BOOT_PROPERTY"] = str(expire_flag_without_test_mode)
+        if capture_sleep_requests:
+            sleep_request_log = root / "sleep-requests.txt"
+            real_sleep = shutil.which("sleep")
+            if real_sleep is None:
+                raise AssertionError("A real sleep executable is required for the bounded polling test")
+            sleep_wrapper = root / "sleep"
+            sleep_wrapper.write_text(
+                textwrap.dedent(
+                    """\
+                    #!/usr/bin/env python3
+                    import os
+                    import sys
+                    import time
+                    from pathlib import Path
+
+                    with Path(os.environ["FAKE_SLEEP_REQUESTS"]).open("a", encoding="utf-8") as output:
+                        output.write(f"{time.monotonic_ns()} {sys.argv[1]}\\n")
+                    os.execv(os.environ["FAKE_REAL_SLEEP"], [os.environ["FAKE_REAL_SLEEP"], *sys.argv[1:]])
+                    """
+                ),
+                encoding="utf-8",
+            )
+            sleep_wrapper.chmod(0o755)
+            environment["FAKE_REAL_SLEEP"] = real_sleep
+            environment["FAKE_SLEEP_REQUESTS"] = str(sleep_request_log)
+            self.sleep_request_log = sleep_request_log
         result = subprocess.run(
             ["bash", str(SCRIPT)],
             cwd=SCRIPT.parents[2],
@@ -252,6 +309,67 @@ class PrepareSmokeImmersiveConfirmationTest(unittest.TestCase):
             sum("put" in command and "immersive_mode_confirmations" in command for command in commands),
             1,
         )
+
+    def test_stable_nonzero_current_user_targets_its_own_confirmation_setting(self):
+        result, transcript, commands = self.run_setup(
+            ["11111111-1111-4111-8111-111111111111", "22222222-2222-4222-8222-222222222222"],
+            current_users=("10", "10"),
+        )
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("current_user_before_reboot_current_user_id=10", transcript)
+        self.assertIn("current_user_after_reboot_current_user_id=10", transcript)
+        setting_commands = [
+            command
+            for command in commands
+            if "settings" in command and "immersive_mode_confirmations" in command
+        ]
+        self.assertGreaterEqual(len(setting_commands), 3)
+        self.assertEqual(
+            {command[command.index("--user") + 1] for command in setting_commands},
+            {"10"},
+        )
+
+    def test_boot_poll_sleep_is_capped_to_remaining_monotonic_deadline(self):
+        result, transcript, _ = self.run_setup(
+            ["11111111-1111-4111-8111-111111111111", "22222222-2222-4222-8222-222222222222"],
+            boot_wait_test_timeout_seconds=1,
+            boot_completed_values=("0",),
+            capture_sleep_requests=True,
+        )
+
+        self.assertNotEqual(result.returncode, 0)
+        sleep_started_ns, requested_sleep_seconds = self.sleep_request_log.read_text(encoding="utf-8").split()
+        self.assertGreater(int(sleep_started_ns), 0)
+        self.assertLess(float(requested_sleep_seconds), 1.0)
+        property_fields = dict(
+            field.split("=", 1)
+            for field in self.record_value(transcript, "boot_poll_001_sys_boot_completed").split(";")
+        )
+        deadline_ns = int(self.record_value(transcript, "boot_wait_deadline_monotonic_ns"))
+        remaining_after_property = (deadline_ns - int(property_fields["finish_ns"])) / 1_000_000_000
+        self.assertGreater(remaining_after_property, 0.0)
+        self.assertLessEqual(float(requested_sleep_seconds), remaining_after_property)
+
+    def test_boot_expiry_flag_is_rejected_outside_test_mode(self):
+        result, transcript, commands = self.run_setup(
+            ["11111111-1111-4111-8111-111111111111", "22222222-2222-4222-8222-222222222222"],
+            expire_flag_without_test_mode="1",
+        )
+
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("setup_failure_reason=test_expiry_flag_outside_test_mode", transcript)
+        self.assertEqual(commands, [])
+
+    def test_boot_expiry_flag_requires_a_boolean_value_in_test_mode(self):
+        result, transcript, commands = self.run_setup(
+            ["11111111-1111-4111-8111-111111111111", "22222222-2222-4222-8222-222222222222"],
+            expire_before_boot_property_test_value="unexpected",
+        )
+
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("setup_failure_reason=invalid_test_expiry_flag", transcript)
+        self.assertEqual(commands, [])
 
     def test_boot_poll_records_transport_and_property_failures_before_ready(self):
         result, transcript, commands = self.run_setup(
