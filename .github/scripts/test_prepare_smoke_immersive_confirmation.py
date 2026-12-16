@@ -7,6 +7,7 @@ import textwrap
 import time
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 
 SCRIPT = Path(__file__).with_name("prepare_smoke_immersive_confirmation.sh")
@@ -180,8 +181,10 @@ class PrepareSmokeImmersiveConfirmationTest(unittest.TestCase):
             encoding="utf-8",
         )
         environment = os.environ.copy()
-        environment.pop("SMOKE_SETUP_TEST_MODE", None)
-        environment.pop("SMOKE_SETUP_TEST_EXPIRE_BEFORE_BOOT_PROPERTY", None)
+        # Keep each child process limited to the test controls selected by this case.
+        for name in tuple(environment):
+            if name.startswith("SMOKE_SETUP_TEST_"):
+                environment.pop(name)
         environment.update(
             {
                 "ANDROID_SERIAL": "emulator-5554",
@@ -273,6 +276,27 @@ class PrepareSmokeImmersiveConfirmationTest(unittest.TestCase):
             else []
         )
         return result, transcript_text, command_log
+
+    def test_inherited_harness_controls_do_not_change_explicit_case(self):
+        inherited_controls = {
+            "SMOKE_SETUP_TEST_MODE": "1",
+            "SMOKE_SETUP_TEST_TIMEOUT_SECONDS": "not-an-integer",
+            "SMOKE_SETUP_TEST_COMMAND_TIMEOUT_SECONDS": "not-an-integer",
+            "SMOKE_SETUP_TEST_FORCE_LATE_BOOT_PROPERTY": "not-a-boolean",
+            "SMOKE_SETUP_TEST_POLL_INTERVAL_SECONDS": "not-a-number",
+            "SMOKE_SETUP_TEST_POLL_ATTEMPT_LIMIT": "not-an-integer",
+            "SMOKE_SETUP_TEST_EXPIRE_BEFORE_BOOT_PROPERTY": "not-a-boolean",
+        }
+        with patch.dict(os.environ, inherited_controls):
+            result, transcript, commands = self.run_setup(
+                ["11111111-1111-4111-8111-111111111111", "22222222-2222-4222-8222-222222222222"],
+                boot_wait_test_timeout_seconds=30,
+            )
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("boot_wait_timeout_seconds=30", transcript)
+        self.assertIn("setting_after_reboot_value_class=confirmed", transcript)
+        self.assertTrue(any(command[-1:] == ["reboot"] for command in commands))
 
     def test_setup_records_same_user_setting_stages_and_monotonic_command_statuses(self):
         result, transcript, commands = self.run_setup(

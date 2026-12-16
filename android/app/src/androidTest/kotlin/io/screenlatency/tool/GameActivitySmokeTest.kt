@@ -763,13 +763,13 @@ class GameActivitySmokeTest {
         private const val UNCONFIRMED_START_ONLY_ARGUMENT = "unconfirmed_start_only"
         private const val SMOKE_TEST_LOG_TAG = "GameActivitySmokeTest"
         private const val FOCUS_OWNER_OBSERVATION_COMMAND =
-            "sh -c 'printf \"window_manager\\n\"; " +
+                "printf 'window_manager\\n'; " +
                 "dumpsys -t 1 window windows 2>/dev/null | " +
-                "grep -E -m 4 \\\"mCurrentFocus|mFocusedApp|mFocusedWindow\\\" | cut -c1-240; " +
-                "printf \"input_dispatcher\\n\"; " +
+                "grep -E -m 4 'mCurrentFocus|mFocusedApp|mFocusedWindow' | cut -c1-240; " +
+                "printf 'input_dispatcher\\n'; " +
                 "dumpsys -t 1 input 2>/dev/null | " +
-                "grep -E -i -A 1 -m 4 \\\"focusedwindows|focusedapplications|focusedwindow|focusedapplication\\\" " +
-                "| cut -c1-240'"
+                "grep -E -i -A 1 -m 4 'focusedwindows|focusedapplications|focusedwindow|focusedapplication' " +
+                "| cut -c1-240"
         private const val MAX_FOCUS_OWNER_OUTPUT_BYTES = 2048
         private const val MAX_FOCUS_OWNER_LINES = 16
         private const val MAX_FOCUS_OWNER_LINE_CHARS = 240
