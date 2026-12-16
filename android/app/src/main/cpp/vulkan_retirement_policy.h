@@ -116,6 +116,21 @@ enum class PresentRetirementEvidence {
     DeviceLost,
 };
 
+// Keep surface replacement required until Vulkan surface teardown succeeds.
+class SurfaceReplacementState final {
+  public:
+    constexpr void requireReplacement() noexcept { required_ = true; }
+
+    constexpr void onSurfaceTeardownResult(bool succeeded) noexcept {
+        if (succeeded) required_ = false;
+    }
+
+    constexpr bool required() const noexcept { return required_; }
+
+  private:
+    bool required_ = false;
+};
+
 enum class SwapchainRecreationPath {
     PresentFenceRetirement,
     CoreDeferredRetirement,

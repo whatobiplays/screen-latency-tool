@@ -1,7 +1,9 @@
+import json
 import os
 import subprocess
 import tempfile
 import textwrap
+import time
 import unittest
 from pathlib import Path
 
@@ -10,92 +12,605 @@ SCRIPT = Path(__file__).with_name("prepare_smoke_immersive_confirmation.sh")
 
 
 class PrepareSmokeImmersiveConfirmationTest(unittest.TestCase):
-    def run_setup(self, boot_ids):
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            adb = root / "adb"
-            adb.write_text(
-                textwrap.dedent(
-                    """\
-                    #!/usr/bin/env python3
-                    import os
-                    import sys
-                    from pathlib import Path
+    def run_setup(
+        self,
+        boot_ids,
+        *,
+        current_users=("0", "0"),
+        initial_setting="null",
+        setting_after_write="confirmed",
+        device_inventory=("emulator-5554\tdevice",),
+        avd_name="screen-latency-api36-arm64",
+        boot_state_failures=0,
+        boot_property_failures=0,
+        boot_completed_values=("1",),
+        boot_state_delay_seconds=0,
+        boot_property_delay_seconds=0,
+        boot_wait_test_timeout_seconds=None,
+        command_delay_category=None,
+        command_delay_seconds=0,
+        command_timeout_test_seconds=None,
+        boot_property_failure_value=None,
+        force_late_boot_property=False,
+        boot_poll_interval_test_seconds=None,
+        boot_poll_attempt_test_limit=None,
+        expire_before_boot_property_test=False,
+    ):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        root = Path(directory.name)
+        adb = root / "adb"
+        adb.write_text(
+            textwrap.dedent(
+                """\
+                #!/usr/bin/env python3
+                import json
+                import os
+                import sys
+                import time
+                from pathlib import Path
 
-                    args = sys.argv[1:]
-                    if args == ["devices"]:
-                        print("List of devices attached\\nemulator-5554\\tdevice")
-                    elif args == ["-s", "emulator-5554", "get-state"]:
-                        print("device")
-                    elif args == ["-s", "emulator-5554", "emu", "avd", "name"]:
-                        print("screen-latency-api36-arm64\\nOK")
-                    elif args[:3] == ["-s", "emulator-5554", "shell"]:
-                        command = args[3:]
-                        if command == ["getprop", "ro.boot.qemu.avd_name"]:
-                            print("screen-latency-api36-arm64")
-                        elif command == ["getprop", "ro.kernel.qemu"]:
-                            print("1")
-                        elif command == ["getprop", "ro.build.version.sdk"]:
-                            print("36")
-                        elif command == ["getprop", "ro.product.cpu.abi"]:
-                            print("arm64-v8a")
-                        elif command == ["getprop", "sys.boot_completed"]:
-                            print("1")
-                        elif command == ["settings", "put", "secure", "immersive_mode_confirmations", "confirmed"]:
-                            pass
-                        elif command == ["settings", "get", "secure", "immersive_mode_confirmations"]:
-                            print("confirmed")
-                        elif command == ["cat", "/proc/sys/kernel/random/boot_id"]:
-                            state = Path(os.environ["FAKE_ADB_STATE"])
-                            count = int(state.read_text()) if state.exists() else 0
-                            values = os.environ["FAKE_BOOT_IDS"].split(",")
-                            print(values[min(count, len(values) - 1)])
-                            state.write_text(str(count + 1))
+                args = sys.argv[1:]
+                Path(os.environ["FAKE_ADB_COMMANDS"]).open("a", encoding="utf-8").write(json.dumps(args) + "\\n")
+                state_path = Path(os.environ["FAKE_ADB_STATE"])
+                state = json.loads(state_path.read_text(encoding="utf-8"))
+                exit_status = 0
+                if args == ["version"]:
+                    category = "version"
+                elif args == ["devices"]:
+                    category = "inventory"
+                elif args[:2] == ["-s", "emulator-5554"]:
+                    command = args[2:]
+                    if command == ["reboot"]:
+                        category = "reboot"
+                    elif command == ["emu", "avd", "name"]:
+                        category = "avd_name"
+                    elif command[:1] == ["shell"] and command[1:] == ["settings", "--user", "0", "put", "secure", "immersive_mode_confirmations", "confirmed"]:
+                        category = "setting_write"
+                    else:
+                        category = "targeted"
+                else:
+                    category = "other"
+                if category == os.environ["FAKE_ADB_DELAY_CATEGORY"]:
+                    time.sleep(float(os.environ["FAKE_ADB_DELAY_SECONDS"]))
+                if args == ["version"]:
+                    print("Android Debug Bridge version 1.0.41\\nVersion 36.0.0-13206524")
+                elif args == ["devices"]:
+                    print("List of devices attached")
+                    for entry in os.environ["FAKE_DEVICE_INVENTORY"].split("|"):
+                        print(entry)
+                elif args[:2] == ["-s", "emulator-5554"]:
+                    command = args[2:]
+                    if command == ["get-state"]:
+                        state["boot_state_reads"] += 1
+                        if state["boot_state_reads"] <= int(os.environ["FAKE_BOOT_STATE_FAILURES"]):
+                            exit_status = 1
                         else:
-                            raise SystemExit("unexpected shell command: " + repr(command))
-                    elif args == ["-s", "emulator-5554", "reboot"]:
+                            time.sleep(float(os.environ["FAKE_BOOT_STATE_DELAY_SECONDS"]))
+                            print("device")
+                    elif command == ["emu", "avd", "name"]:
+                        print(os.environ["FAKE_AVD_NAME"] + "\\nOK")
+                    elif command[:1] == ["shell"]:
+                        shell = command[1:]
+                        if shell == ["am", "get-current-user"]:
+                            users = os.environ["FAKE_CURRENT_USERS"].split(",")
+                            index = state["user_reads"]
+                            print(users[min(index, len(users) - 1)])
+                            state["user_reads"] = index + 1
+                        elif shell == ["getprop", "ro.boot.qemu.avd_name"]:
+                            print(os.environ["FAKE_AVD_NAME"])
+                        elif shell == ["getprop", "ro.kernel.qemu"]:
+                            print("1")
+                        elif shell == ["getprop", "ro.build.version.sdk"]:
+                            print("36")
+                        elif shell == ["getprop", "ro.product.cpu.abi"]:
+                            print("arm64-v8a")
+                        elif shell == ["getprop", "ro.build.fingerprint"]:
+                            print("google/sdk_gphone64_arm64/emu64a:16/TEST.1/123:user/release-keys")
+                        elif shell == ["getprop", "sys.boot_completed"]:
+                            state["boot_property_reads"] += 1
+                            if state["boot_property_reads"] <= int(os.environ["FAKE_BOOT_PROPERTY_FAILURES"]):
+                                exit_status = 1
+                            failure_value = os.environ["FAKE_BOOT_PROPERTY_FAILURE_VALUE"]
+                            if failure_value:
+                                print(failure_value)
+                            else:
+                                time.sleep(float(os.environ["FAKE_BOOT_PROPERTY_DELAY_SECONDS"]))
+                                values = os.environ["FAKE_BOOT_COMPLETED_VALUES"].split(",")
+                                index = state["boot_property_reads"] - 1
+                                print(values[min(index, len(values) - 1)])
+                        elif shell == ["settings", "--user", "0", "get", "secure", "immersive_mode_confirmations"]:
+                            print(state["setting"])
+                        elif shell == ["settings", "--user", "0", "put", "secure", "immersive_mode_confirmations", "confirmed"]:
+                            state["setting"] = os.environ["FAKE_SETTING_AFTER_WRITE"]
+                        elif shell == ["cat", "/proc/sys/kernel/random/boot_id"]:
+                            index = state["boot_reads"]
+                            values = os.environ["FAKE_BOOT_IDS"].split(",")
+                            print(values[min(index, len(values) - 1)])
+                            state["boot_reads"] = index + 1
+                        else:
+                            raise SystemExit("unexpected shell command: " + repr(shell))
+                    elif command == ["reboot"]:
                         pass
                     else:
-                        raise SystemExit("unexpected adb command: " + repr(args))
-                    """
-                ),
-                encoding="utf-8",
-            )
-            adb.chmod(0o755)
-            environment = os.environ.copy()
-            environment.update(
+                        raise SystemExit("unexpected adb command: " + repr(command))
+                else:
+                    raise SystemExit("unexpected adb command: " + repr(args))
+                state_path.write_text(json.dumps(state), encoding="utf-8")
+                raise SystemExit(exit_status)
+                """
+            ),
+            encoding="utf-8",
+        )
+        adb.chmod(0o755)
+        transcript = root / "screen-latency-tool-setup-transcript.txt"
+        commands = root / "adb-commands.jsonl"
+        state = root / "adb-state.json"
+        state.write_text(
+            json.dumps(
                 {
-                    "ANDROID_SERIAL": "emulator-5554",
-                    "FAKE_ADB_STATE": str(root / "boot-id-read-count"),
-                    "FAKE_BOOT_IDS": ",".join(boot_ids),
-                    "PATH": str(root) + os.pathsep + environment["PATH"],
+                    "boot_reads": 0,
+                    "boot_state_reads": 0,
+                    "boot_property_reads": 0,
+                    "user_reads": 0,
+                    "setting": initial_setting,
                 }
-            )
-            return subprocess.run(
-                ["bash", str(SCRIPT)],
-                cwd=SCRIPT.parents[2],
-                env=environment,
-                capture_output=True,
-                text=True,
-                timeout=10,
-                check=False,
-            )
+            ),
+            encoding="utf-8",
+        )
+        environment = os.environ.copy()
+        environment.update(
+            {
+                "ANDROID_SERIAL": "emulator-5554",
+                "RUNNER_TEMP": str(root),
+                "SMOKE_SETUP_TRANSCRIPT_PATH": str(transcript),
+                "FAKE_ADB_STATE": str(state),
+                "FAKE_ADB_COMMANDS": str(commands),
+                "FAKE_BOOT_IDS": ",".join(boot_ids),
+                "FAKE_CURRENT_USERS": ",".join(current_users),
+                "FAKE_SETTING_AFTER_WRITE": setting_after_write,
+                "FAKE_DEVICE_INVENTORY": "|".join(device_inventory),
+                "FAKE_AVD_NAME": avd_name,
+                "FAKE_BOOT_STATE_FAILURES": str(boot_state_failures),
+                "FAKE_BOOT_PROPERTY_FAILURES": str(boot_property_failures),
+                "FAKE_BOOT_COMPLETED_VALUES": ",".join(boot_completed_values),
+                "FAKE_BOOT_STATE_DELAY_SECONDS": str(boot_state_delay_seconds),
+                "FAKE_BOOT_PROPERTY_DELAY_SECONDS": str(boot_property_delay_seconds),
+                "FAKE_ADB_DELAY_CATEGORY": command_delay_category or "none",
+                "FAKE_ADB_DELAY_SECONDS": str(command_delay_seconds),
+                "FAKE_BOOT_PROPERTY_FAILURE_VALUE": boot_property_failure_value or "",
+                "PATH": str(root) + os.pathsep + environment["PATH"],
+            }
+        )
+        if boot_wait_test_timeout_seconds is not None:
+            environment["SMOKE_SETUP_TEST_MODE"] = "1"
+            environment["SMOKE_SETUP_TEST_TIMEOUT_SECONDS"] = str(boot_wait_test_timeout_seconds)
+        if command_timeout_test_seconds is not None:
+            environment["SMOKE_SETUP_TEST_MODE"] = "1"
+            environment["SMOKE_SETUP_TEST_COMMAND_TIMEOUT_SECONDS"] = str(command_timeout_test_seconds)
+        if force_late_boot_property:
+            environment["SMOKE_SETUP_TEST_MODE"] = "1"
+            environment["SMOKE_SETUP_TEST_FORCE_LATE_BOOT_PROPERTY"] = "1"
+        if boot_poll_interval_test_seconds is not None:
+            environment["SMOKE_SETUP_TEST_MODE"] = "1"
+            environment["SMOKE_SETUP_TEST_POLL_INTERVAL_SECONDS"] = str(boot_poll_interval_test_seconds)
+        if boot_poll_attempt_test_limit is not None:
+            environment["SMOKE_SETUP_TEST_MODE"] = "1"
+            environment["SMOKE_SETUP_TEST_POLL_ATTEMPT_LIMIT"] = str(boot_poll_attempt_test_limit)
+        if expire_before_boot_property_test:
+            environment["SMOKE_SETUP_TEST_MODE"] = "1"
+            environment["SMOKE_SETUP_TEST_EXPIRE_BEFORE_BOOT_PROPERTY"] = "1"
+        result = subprocess.run(
+            ["bash", str(SCRIPT)],
+            cwd=SCRIPT.parents[2],
+            env=environment,
+            capture_output=True,
+            text=True,
+            timeout=15,
+            check=False,
+        )
+        transcript_text = transcript.read_text(encoding="utf-8") if transcript.exists() else ""
+        command_log = (
+            [json.loads(line) for line in commands.read_text(encoding="utf-8").splitlines()]
+            if commands.exists()
+            else []
+        )
+        return result, transcript_text, command_log
 
-    def test_confirmation_setup_requires_a_new_boot_epoch(self):
-        result = self.run_setup(
+    def test_setup_records_same_user_setting_stages_and_monotonic_command_statuses(self):
+        result, transcript, commands = self.run_setup(
+            ["11111111-1111-4111-8111-111111111111", "22222222-2222-4222-8222-222222222222"]
+        )
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("setting_before_write_value_class=unset", transcript)
+        self.assertIn("setting_after_write_value_class=confirmed", transcript)
+        self.assertIn("setting_before_reboot_value_class=confirmed", transcript)
+        self.assertIn("setting_after_reboot_value_class=confirmed", transcript)
+        self.assertIn("current_user_before_reboot_current_user_id=0", transcript)
+        self.assertIn("current_user_after_reboot_current_user_id=0", transcript)
+        self.assertIn("current_user_unchanged=true", transcript)
+        self.assertIn("setting_write_command_status=0", transcript)
+        self.assertIn("boot_wait_status=completed", transcript)
+        self.assertIn("boot_wait_timeout_seconds=120", transcript)
+        self.assertIn("setup_exit_status=0", transcript)
+        self.assertLessEqual(
+            int(self.record_value(transcript, "boot_wait_finished_monotonic_ns")),
+            int(self.record_value(transcript, "boot_wait_deadline_monotonic_ns")),
+        )
+        self.assertIn("before_reboot_build_fingerprint=google/sdk_gphone64_arm64/emu64a:16/TEST.1/123:user/release-keys", transcript)
+        self.assertIn("adb_version=Android Debug Bridge version 1.0.41", transcript)
+        self.assertIn("adb_platform_tools_version=36.0.0-13206524", transcript)
+
+        for label in ("setting_before_write", "setting_after_write", "setting_before_reboot", "setting_after_reboot"):
+            started = int(self.record_value(transcript, f"{label}_started_monotonic_ns"))
+            finished = int(self.record_value(transcript, f"{label}_finished_monotonic_ns"))
+            self.assertLessEqual(started, finished)
+
+        self.assertEqual(sum(command[-1:] == ["reboot"] for command in commands), 1)
+        self.assertEqual(
+            sum("put" in command and "immersive_mode_confirmations" in command for command in commands),
+            1,
+        )
+
+    def test_boot_poll_records_transport_and_property_failures_before_ready(self):
+        result, transcript, commands = self.run_setup(
+            ["11111111-1111-4111-8111-111111111111", "22222222-2222-4222-8222-222222222222"],
+            boot_state_failures=1,
+            boot_property_failures=1,
+        )
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("status=1", self.record_value(transcript, "boot_poll_001_get_state"))
+        self.assertIn("class=unavailable", self.record_value(transcript, "boot_poll_001_get_state"))
+        self.assertIn(
+            "status=not_run;class=not_run",
+            self.record_value(transcript, "boot_poll_001_sys_boot_completed"),
+        )
+        self.assertIn("status=1", self.record_value(transcript, "boot_poll_002_sys_boot_completed"))
+        self.assertIn("class=unavailable", self.record_value(transcript, "boot_poll_002_sys_boot_completed"))
+        self.assertIn("class=complete", self.record_value(transcript, "boot_poll_003_sys_boot_completed"))
+        self.assertIn("boot_poll_get_state_failure_count=1", transcript)
+        self.assertIn("boot_poll_property_failure_count=1", transcript)
+        self.assertIn("boot_wait_failure_class=none", transcript)
+        state_fields = dict(
+            field.split("=", 1)
+            for field in self.record_value(transcript, "boot_poll_001_get_state").split(";")
+        )
+        property_fields = dict(
+            field.split("=", 1)
+            for field in self.record_value(transcript, "boot_poll_002_sys_boot_completed").split(";")
+        )
+        self.assertLessEqual(int(state_fields["start_ns"]), int(state_fields["finish_ns"]))
+        self.assertLessEqual(int(property_fields["start_ns"]), int(property_fields["finish_ns"]))
+        self.assertEqual(sum(command[-1:] == ["get-state"] for command in commands), 3)
+        self.assertEqual(
+            sum(command[-2:] == ["getprop", "sys.boot_completed"] for command in commands),
+            2,
+        )
+        self.assertEqual(sum(command[-1:] == ["reboot"] for command in commands), 1)
+        self.assertEqual(
+            sum("put" in command and "immersive_mode_confirmations" in command for command in commands),
+            1,
+        )
+
+    def test_boot_poll_command_timeout_is_classified_and_bounded_by_deadline(self):
+        started = time.monotonic()
+        result, transcript, commands = self.run_setup(
+            ["11111111-1111-4111-8111-111111111111", "22222222-2222-4222-8222-222222222222"],
+            boot_state_delay_seconds=3,
+            boot_wait_test_timeout_seconds=1,
+        )
+        elapsed = time.monotonic() - started
+
+        self.assertNotEqual(result.returncode, 0)
+        self.assertLess(elapsed, 3)
+        self.assertIn("status=124", self.record_value(transcript, "boot_poll_001_get_state"))
+        self.assertIn("class=timeout", self.record_value(transcript, "boot_poll_001_get_state"))
+        self.assertIn(
+            "status=not_run;class=not_run",
+            self.record_value(transcript, "boot_poll_001_sys_boot_completed"),
+        )
+        self.assertIn("boot_poll_get_state_timeout_count=1", transcript)
+        self.assertIn("boot_wait_timeout_seconds=1", transcript)
+        self.assertIn("boot_wait_deadline_monotonic_ns=", transcript)
+        self.assertIn("boot_wait_status=timed_out", transcript)
+        self.assertIn("boot_wait_failure_class=get_state_command_timeout", transcript)
+        self.assertEqual(sum(command[-1:] == ["get-state"] for command in commands), 1)
+        self.assertEqual(sum(command[-2:] == ["getprop", "sys.boot_completed"] for command in commands), 0)
+        get_state_fields = dict(
+            field.split("=", 1)
+            for field in self.record_value(transcript, "boot_poll_001_get_state").split(";")
+        )
+        deadline_ns = int(self.record_value(transcript, "boot_wait_deadline_monotonic_ns"))
+        self.assertLessEqual(int(get_state_fields["finish_ns"]), deadline_ns + 250_000_000)
+
+    def test_boot_property_poll_command_timeout_is_classified_and_bounded_by_deadline(self):
+        started = time.monotonic()
+        result, transcript, commands = self.run_setup(
+            ["11111111-1111-4111-8111-111111111111", "22222222-2222-4222-8222-222222222222"],
+            boot_property_delay_seconds=3,
+            boot_wait_test_timeout_seconds=1,
+        )
+        elapsed = time.monotonic() - started
+
+        self.assertNotEqual(result.returncode, 0)
+        self.assertLess(elapsed, 3)
+        self.assertIn("boot_wait_status=timed_out", transcript)
+        self.assertIn("boot_wait_failure_class=boot_property_command_timeout", transcript)
+        self.assertIn("boot_poll_property_timeout_count=1", transcript)
+        self.assertEqual(sum(command[-1:] == ["get-state"] for command in commands), 1)
+        self.assertEqual(sum(command[-2:] == ["getprop", "sys.boot_completed"] for command in commands), 1)
+        self.assertEqual(sum(command[-1:] == ["reboot"] for command in commands), 1)
+        self.assertEqual(
+            sum("put" in command and "immersive_mode_confirmations" in command for command in commands),
+            1,
+        )
+        property_fields = dict(
+            field.split("=", 1)
+            for field in self.record_value(transcript, "boot_poll_001_sys_boot_completed").split(";")
+        )
+        deadline_ns = int(self.record_value(transcript, "boot_wait_deadline_monotonic_ns"))
+        self.assertLessEqual(int(property_fields["start_ns"]), deadline_ns)
+        self.assertLessEqual(int(property_fields["finish_ns"]), deadline_ns + 250_000_000)
+        self.assertEqual(property_fields["status"], "124")
+        self.assertEqual(property_fields["class"], "timeout")
+
+    def test_boot_state_poll_has_its_own_command_limit_inside_readiness_deadline(self):
+        result, transcript, commands = self.run_setup(
+            ["11111111-1111-4111-8111-111111111111", "22222222-2222-4222-8222-222222222222"],
+            boot_state_delay_seconds=3,
+            boot_wait_test_timeout_seconds=2,
+            command_timeout_test_seconds=1,
+        )
+
+        self.assertNotEqual(result.returncode, 0)
+        poll = dict(
+            field.split("=", 1)
+            for field in self.record_value(transcript, "boot_poll_001_get_state").split(";")
+        )
+        self.assertEqual(poll["status"], "124")
+        self.assertEqual(poll["class"], "timeout")
+        self.assertLessEqual(int(poll["finish_ns"]) - int(poll["start_ns"]), 1_500_000_000)
+        self.assertLess(int(poll["command_deadline_ns"]), int(poll["readiness_deadline_ns"]))
+        self.assertLessEqual(int(poll["finish_ns"]), int(poll["command_deadline_ns"]) + 250_000_000)
+        self.assertEqual(self.record_value(transcript, "boot_poll_get_state_timeout_count"), "1")
+        self.assertFalse(any(command[-2:] == ["getprop", "sys.boot_completed"] for command in commands))
+
+    def test_boot_property_poll_has_its_own_command_limit_inside_readiness_deadline(self):
+        result, transcript, commands = self.run_setup(
+            ["11111111-1111-4111-8111-111111111111", "22222222-2222-4222-8222-222222222222"],
+            boot_property_delay_seconds=3,
+            boot_wait_test_timeout_seconds=2,
+            command_timeout_test_seconds=1,
+        )
+
+        self.assertNotEqual(result.returncode, 0)
+        poll = dict(
+            field.split("=", 1)
+            for field in self.record_value(transcript, "boot_poll_001_sys_boot_completed").split(";")
+        )
+        self.assertEqual(poll["status"], "124")
+        self.assertEqual(poll["class"], "timeout")
+        self.assertLessEqual(int(poll["finish_ns"]) - int(poll["start_ns"]), 1_500_000_000)
+        self.assertLess(int(poll["command_deadline_ns"]), int(poll["readiness_deadline_ns"]))
+        self.assertLessEqual(int(poll["finish_ns"]), int(poll["command_deadline_ns"]) + 250_000_000)
+        self.assertEqual(self.record_value(transcript, "boot_poll_property_timeout_count"), "1")
+        self.assertEqual(sum(command[-2:] == ["getprop", "sys.boot_completed"] for command in commands), 1)
+
+    def test_boot_incomplete_timeout_records_latest_property_classification(self):
+        result, transcript, commands = self.run_setup(
+            ["11111111-1111-4111-8111-111111111111", "22222222-2222-4222-8222-222222222222"],
+            boot_completed_values=("0",),
+            boot_wait_test_timeout_seconds=1,
+        )
+
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("status=0", self.record_value(transcript, "boot_poll_001_sys_boot_completed"))
+        self.assertIn("class=not_complete", self.record_value(transcript, "boot_poll_001_sys_boot_completed"))
+        self.assertIn("boot_poll_not_completed_count=1", transcript)
+        self.assertIn("boot_wait_timeout_seconds=1", transcript)
+        self.assertIn("boot_wait_status=timed_out", transcript)
+        self.assertIn("boot_wait_failure_class=boot_not_completed", transcript)
+        self.assertEqual(sum(command[-1:] == ["get-state"] for command in commands), 1)
+        self.assertEqual(sum(command[-2:] == ["getprop", "sys.boot_completed"] for command in commands), 1)
+
+    def test_failed_setup_keeps_transcript_and_records_post_write_observation(self):
+        result, transcript, commands = self.run_setup(
+            ["11111111-1111-4111-8111-111111111111", "22222222-2222-4222-8222-222222222222"],
+            setting_after_write="unconfirmed",
+        )
+
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("setting_after_write_value_class=unconfirmed", transcript)
+        self.assertIn("setup_failure_reason=setting_after_write_unconfirmed", transcript)
+        self.assertIn("setting_after_reboot_observation_status=not_observed_setting_after_write_unconfirmed", transcript)
+        self.assertIn("setup_exit_status=1", transcript)
+        self.assertFalse(any(command[-1:] == ["reboot"] for command in commands))
+
+    def test_user_change_is_reported_after_same_user_post_reboot_read(self):
+        result, transcript, _ = self.run_setup(
+            ["11111111-1111-4111-8111-111111111111", "22222222-2222-4222-8222-222222222222"],
+            current_users=("0", "1"),
+        )
+
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("current_user_before_reboot_current_user_id=0", transcript)
+        self.assertIn("current_user_after_reboot_current_user_id=1", transcript)
+        self.assertIn("current_user_unchanged=false", transcript)
+        self.assertIn("setting_after_reboot_value_class=confirmed", transcript)
+        self.assertIn("setup_failure_reason=current_user_changed", transcript)
+
+    def test_setup_requires_a_new_boot_epoch_and_keeps_post_reboot_setting_observation(self):
+        result, transcript, _ = self.run_setup(
             ["11111111-1111-4111-8111-111111111111", "11111111-1111-4111-8111-111111111111"]
         )
 
         self.assertNotEqual(result.returncode, 0, result.stdout)
         self.assertIn("boot ID did not change", result.stderr)
+        self.assertIn("setting_after_reboot_value_class=confirmed", transcript)
+        self.assertIn("setup_failure_reason=boot_id_unchanged", transcript)
 
-    def test_confirmation_setup_accepts_a_new_boot_epoch(self):
-        result = self.run_setup(
-            ["11111111-1111-4111-8111-111111111111", "22222222-2222-4222-8222-222222222222"]
+    def test_additional_device_is_rejected_before_any_targeted_query(self):
+        result, transcript, commands = self.run_setup(
+            ["11111111-1111-4111-8111-111111111111", "22222222-2222-4222-8222-222222222222"],
+            device_inventory=("emulator-5554\tdevice", "usb-device-1\tunauthorized"),
         )
 
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn("smoke_boot_epoch_changed=true", result.stdout)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("device_inventory_rejected", transcript)
+        self.assertFalse(any(command[:2] == ["-s", "emulator-5554"] for command in commands))
+
+    def test_failed_boot_property_output_cannot_satisfy_readiness_after_deadline(self):
+        result, transcript, commands = self.run_setup(
+            ["11111111-1111-4111-8111-111111111111", "22222222-2222-4222-8222-222222222222"],
+            boot_property_failures=1,
+            boot_property_failure_value="1",
+            boot_wait_test_timeout_seconds=1,
+        )
+
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("boot_wait_status=timed_out", transcript)
+        self.assertIn("boot_completed_value=unavailable", transcript)
+        self.assertIn("boot_poll_property_failure_count=1", transcript)
+        self.assertIn("class=unavailable", self.record_value(transcript, "boot_poll_001_sys_boot_completed"))
+        self.assertEqual(sum(command[-2:] == ["getprop", "sys.boot_completed"] for command in commands), 1)
+
+    def test_successful_boot_property_result_completed_after_deadline_is_rejected(self):
+        result, transcript, commands = self.run_setup(
+            ["11111111-1111-4111-8111-111111111111", "22222222-2222-4222-8222-222222222222"],
+            force_late_boot_property=True,
+        )
+
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("boot_wait_status=timed_out", transcript)
+        self.assertIn("boot_completed_value=unavailable", transcript)
+        property_record = self.record_value(transcript, "boot_poll_001_sys_boot_completed")
+        self.assertIn("status=124", property_record)
+        self.assertIn("class=timeout", property_record)
+        self.assertEqual(sum(command[-2:] == ["getprop", "sys.boot_completed"] for command in commands), 1)
+
+    def test_deadline_expiring_before_boot_property_records_one_not_run_observation(self):
+        result, transcript, commands = self.run_setup(
+            ["11111111-1111-4111-8111-111111111111", "22222222-2222-4222-8222-222222222222"],
+            expire_before_boot_property_test=True,
+            boot_poll_attempt_test_limit=1,
+        )
+
+        self.assertNotEqual(result.returncode, 0)
+        observations = [
+            line
+            for line in transcript.splitlines()
+            if line.startswith("boot_poll_001_sys_boot_completed=")
+        ]
+        self.assertEqual(len(observations), 1)
+        self.assertIn("status=not_run;class=deadline_expired", observations[0])
+        self.assertEqual(self.record_value(transcript, "boot_poll_observation_omitted_count"), "0")
+        self.assertEqual(
+            sum(command[-2:] == ["getprop", "sys.boot_completed"] for command in commands),
+            0,
+        )
+
+    def test_boot_poll_transcript_stays_bounded_and_keeps_terminal_failure(self):
+        result, transcript, _ = self.run_setup(
+            ["11111111-1111-4111-8111-111111111111", "22222222-2222-4222-8222-222222222222"],
+            boot_completed_values=("0",),
+            boot_poll_attempt_test_limit=8,
+            boot_poll_interval_test_seconds=0,
+        )
+
+        self.assertNotEqual(result.returncode, 0)
+        self.assertLessEqual(len(transcript.encode("utf-8")), 32 * 1024)
+        self.assertIn("boot_wait_status=timed_out", transcript)
+        self.assertIn("boot_wait_failure_class=boot_not_completed", transcript)
+        self.assertIn("boot_poll_test_attempt_limit_reached=8", transcript)
+        self.assertEqual(self.record_value(transcript, "boot_poll_observation_omitted_count"), "8")
+        self.assertEqual(self.record_value(transcript, "boot_poll_terminal_attempt_count"), "8")
+        self.assertIn("boot_poll_terminal_sys_boot_completed=", transcript)
+        terminal_property = self.record_value(transcript, "boot_poll_terminal_sys_boot_completed")
+        self.assertIn("class=not_complete", terminal_property)
+
+    def test_version_command_timeout_is_recorded_and_stops_setup(self):
+        result, transcript, commands = self.run_setup(
+            ["11111111-1111-4111-8111-111111111111", "22222222-2222-4222-8222-222222222222"],
+            command_delay_category="version",
+            command_delay_seconds=3,
+            command_timeout_test_seconds=1,
+        )
+
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("adb_version_command_status=124", transcript)
+        self.assertIn("adb_version_failure_class=timeout", transcript)
+        self.assertIn("setup_failure_reason=adb_version_unavailable", transcript)
+        self.assertEqual(commands, [["version"]])
+
+    def test_device_inventory_timeout_is_recorded_before_targeted_queries(self):
+        result, transcript, commands = self.run_setup(
+            ["11111111-1111-4111-8111-111111111111", "22222222-2222-4222-8222-222222222222"],
+            command_delay_category="inventory",
+            command_delay_seconds=3,
+            command_timeout_test_seconds=1,
+        )
+
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("device_inventory_command_status=124", transcript)
+        self.assertIn("device_inventory_failure_class=timeout", transcript)
+        self.assertIn("setup_failure_reason=device_inventory_command_failed", transcript)
+        self.assertEqual(commands, [["version"], ["devices"]])
+
+    def test_required_identity_command_timeout_stops_before_mutation(self):
+        result, transcript, commands = self.run_setup(
+            ["11111111-1111-4111-8111-111111111111", "22222222-2222-4222-8222-222222222222"],
+            command_delay_category="avd_name",
+            command_delay_seconds=3,
+            command_timeout_test_seconds=1,
+        )
+
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("before_reboot_avd_name_command_status=124", transcript)
+        self.assertIn("before_reboot_avd_name_failure_class=timeout", transcript)
+        self.assertIn("setup_failure_reason=avd_query_failed", transcript)
+        self.assertFalse(any(command[-1:] == ["reboot"] for command in commands))
+        self.assertFalse(any("immersive_mode_confirmations" in command and "put" in command for command in commands))
+
+    def test_setting_write_timeout_is_indeterminate_and_never_retried(self):
+        result, transcript, commands = self.run_setup(
+            ["11111111-1111-4111-8111-111111111111", "22222222-2222-4222-8222-222222222222"],
+            command_delay_category="setting_write",
+            command_delay_seconds=3,
+            command_timeout_test_seconds=1,
+        )
+
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("setting_write_command_status=124", transcript)
+        self.assertIn("setting_write_failure_class=timeout", transcript)
+        self.assertIn("setup_failure_reason=setting_write_failed", transcript)
+        self.assertEqual(sum("put" in command and "immersive_mode_confirmations" in command for command in commands), 1)
+        self.assertFalse(any("get" in command and "immersive_mode_confirmations" in command for command in commands[commands.index(next(command for command in commands if "put" in command and "immersive_mode_confirmations" in command)) + 1:]))
+        self.assertFalse(any(command[-1:] == ["reboot"] for command in commands))
+
+    def test_reboot_timeout_is_indeterminate_and_never_retried(self):
+        result, transcript, commands = self.run_setup(
+            ["11111111-1111-4111-8111-111111111111", "22222222-2222-4222-8222-222222222222"],
+            command_delay_category="reboot",
+            command_delay_seconds=3,
+            command_timeout_test_seconds=1,
+        )
+
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("confirmation_reboot_command_status=124", transcript)
+        self.assertIn("confirmation_reboot_failure_class=timeout", transcript)
+        self.assertIn("setup_failure_reason=confirmation_reboot_failed", transcript)
+        self.assertEqual(sum(command[-1:] == ["reboot"] for command in commands), 1)
+        self.assertFalse(any(command[-1:] == ["get-state"] for command in commands))
+
+    @staticmethod
+    def record_value(transcript, key):
+        for line in reversed(transcript.splitlines()):
+            name, separator, value = line.partition("=")
+            if separator and name == key:
+                return value
+        raise AssertionError(f"missing transcript field: {key}")
 
 
 if __name__ == "__main__":

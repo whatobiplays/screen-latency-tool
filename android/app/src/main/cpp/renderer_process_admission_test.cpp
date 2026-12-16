@@ -8,6 +8,16 @@
 
 namespace {
 
+void recordAdmission(std::atomic<int>& activeRuntimeCount,
+                     std::atomic<int>& maximumActiveRuntimeCount) {
+    const int active = activeRuntimeCount.fetch_add(1, std::memory_order_relaxed) + 1;
+    int maximum = maximumActiveRuntimeCount.load(std::memory_order_relaxed);
+    while (active > maximum &&
+           !maximumActiveRuntimeCount.compare_exchange_weak(
+               maximum, active, std::memory_order_relaxed)) {
+    }
+}
+
 void testPreliminaryWaitFailureAllowsAdmissionAfterCleanRetirement() {
     screen_latency::RendererProcessAdmission admission;
     std::atomic<int> activeRuntimeCount{0};
@@ -15,39 +25,43 @@ void testPreliminaryWaitFailureAllowsAdmissionAfterCleanRetirement() {
     bool rendererTerminalAfterWaitFailure = false;
 
     assert(admission.enterRuntime());
-    activeRuntimeCount.fetch_add(1, std::memory_order_relaxed);
+    activeRuntimeCount.store(1, std::memory_order_relaxed);
+    maximumActiveRuntimeCount.store(1, std::memory_order_relaxed);
     rendererTerminalAfterWaitFailure = true;
     assert(!admission.tryArmWhileAdmitted([&]() {
         return !rendererTerminalAfterWaitFailure;
     }));
     assert(!admission.restartRequired());
 
-    std::promise<void> secondRuntimeRequested;
+    std::promise<void> secondRuntimeContended;
     std::promise<bool> secondRuntimeEntered;
+    std::promise<void> releaseSecondRuntime;
+    auto releaseSecondRuntimeSignal = releaseSecondRuntime.get_future();
     std::thread secondRuntime([&]() {
-        secondRuntimeRequested.set_value();
-        const bool entered = admission.enterRuntime();
+        const bool entered = admission.enterRuntimeForTest(
+            [&]() { secondRuntimeContended.set_value(); },
+            [&]() { recordAdmission(activeRuntimeCount, maximumActiveRuntimeCount); });
+        secondRuntimeEntered.set_value(entered);
         if (entered) {
-            const int active = activeRuntimeCount.fetch_add(1, std::memory_order_relaxed) + 1;
-            int maximum = maximumActiveRuntimeCount.load(std::memory_order_relaxed);
-            while (active > maximum &&
-                   !maximumActiveRuntimeCount.compare_exchange_weak(
-                       maximum, active, std::memory_order_relaxed)) {
-            }
-            secondRuntimeEntered.set_value(true);
-            activeRuntimeCount.fetch_sub(1, std::memory_order_relaxed);
-            admission.releaseRuntime(screen_latency::RuntimeOwnerDisposition::Released);
-            return;
+            releaseSecondRuntimeSignal.wait();
+            admission.releaseRuntimeForTest(
+                screen_latency::RuntimeOwnerDisposition::Released,
+                [&]() { activeRuntimeCount.fetch_sub(1, std::memory_order_relaxed); });
         }
-        secondRuntimeEntered.set_value(false);
     });
-    secondRuntimeRequested.get_future().wait();
 
-    activeRuntimeCount.fetch_sub(1, std::memory_order_relaxed);
-    admission.releaseRuntime(screen_latency::RuntimeOwnerDisposition::Released);
+    // This signal is emitted from inside enterRuntime while the admission lock is
+    // held, immediately before a contending runtime waits for the current owner.
+    secondRuntimeContended.get_future().wait();
+    admission.releaseRuntimeForTest(
+        screen_latency::RuntimeOwnerDisposition::Released,
+        [&]() { activeRuntimeCount.fetch_sub(1, std::memory_order_relaxed); });
     assert(secondRuntimeEntered.get_future().get());
+    assert(activeRuntimeCount.load(std::memory_order_relaxed) == 1);
+    releaseSecondRuntime.set_value();
     secondRuntime.join();
-    assert(maximumActiveRuntimeCount.load(std::memory_order_relaxed) <= 1);
+    assert(activeRuntimeCount.load(std::memory_order_relaxed) == 0);
+    assert(maximumActiveRuntimeCount.load(std::memory_order_relaxed) == 1);
 
     // A terminal renderer error with completed cleanup leaves process admission open.
     assert(!admission.restartRequired());
@@ -57,29 +71,40 @@ void testPreliminaryWaitFailureAllowsAdmissionAfterCleanRetirement() {
 
 void testRetainedUnresolvedOwnerLatchesAdmissionAndBoundsRuntimeOwnership() {
     screen_latency::RendererProcessAdmission admission;
+    std::atomic<int> activeRuntimeCount{0};
+    std::atomic<int> maximumActiveRuntimeCount{0};
     std::atomic<int> runtimeAllocations{0};
     const bool rendererTerminalAfterRetirementFailure = true;
     assert(admission.enterRuntime());
+    activeRuntimeCount.store(1, std::memory_order_relaxed);
+    maximumActiveRuntimeCount.store(1, std::memory_order_relaxed);
     runtimeAllocations.fetch_add(1, std::memory_order_relaxed);
     assert(!admission.tryArmWhileAdmitted([&]() {
         return !rendererTerminalAfterRetirementFailure;
     }));
 
-    std::promise<void> secondRuntimeRequested;
+    std::promise<void> secondRuntimeContended;
     std::promise<bool> secondRuntimeEntered;
     std::thread secondRuntime([&]() {
-        secondRuntimeRequested.set_value();
-        const bool entered = admission.enterRuntime();
-        if (entered) runtimeAllocations.fetch_add(1, std::memory_order_relaxed);
+        const bool entered = admission.enterRuntimeForTest(
+            [&]() { secondRuntimeContended.set_value(); },
+            [&]() {
+                runtimeAllocations.fetch_add(1, std::memory_order_relaxed);
+                recordAdmission(activeRuntimeCount, maximumActiveRuntimeCount);
+            });
         secondRuntimeEntered.set_value(entered);
         if (entered) {
-            admission.releaseRuntime(screen_latency::RuntimeOwnerDisposition::Released);
+            admission.releaseRuntimeForTest(
+                screen_latency::RuntimeOwnerDisposition::Released,
+                [&]() { activeRuntimeCount.fetch_sub(1, std::memory_order_relaxed); });
         }
     });
-    secondRuntimeRequested.get_future().wait();
 
+    secondRuntimeContended.get_future().wait();
     assert(!admission.tryArmWhileAdmitted([]() { return false; }));
-    admission.releaseRuntime(screen_latency::RuntimeOwnerDisposition::RetainedUnresolved);
+    admission.releaseRuntimeForTest(
+        screen_latency::RuntimeOwnerDisposition::RetainedUnresolved,
+        [&]() { activeRuntimeCount.fetch_sub(1, std::memory_order_relaxed); });
     assert(!secondRuntimeEntered.get_future().get());
     secondRuntime.join();
 
@@ -88,6 +113,8 @@ void testRetainedUnresolvedOwnerLatchesAdmissionAndBoundsRuntimeOwnership() {
         assert(!admission.tryArmWhileAdmitted([]() { return true; }));
     }
     assert(runtimeAllocations.load(std::memory_order_relaxed) == 1);
+    assert(maximumActiveRuntimeCount.load(std::memory_order_relaxed) == 1);
+    assert(activeRuntimeCount.load(std::memory_order_relaxed) == 0);
     assert(admission.dispositionName() == std::string("restart-required"));
 }
 

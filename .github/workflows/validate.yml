@@ -145,10 +145,13 @@ jobs:
           fi
           echo "serial=${matching_serials[0]}" >> "${GITHUB_OUTPUT}"
       - name: Confirm immersive mode on the verified smoke AVD
+        id: confirm-immersive
         env:
           ANDROID_SERIAL: ${{ steps.boot-emulator.outputs.serial }}
+          SMOKE_SETUP_TRANSCRIPT_PATH: ${{ runner.temp }}/screen-latency-tool-setup-transcript.txt
         run: bash .github/scripts/prepare_smoke_immersive_confirmation.sh
       - name: Run the bounded GameActivity and Vulkan integration smoke
+        id: run-smoke
         env:
           ANDROID_SERIAL: ${{ steps.boot-emulator.outputs.serial }}
         run: ./android/gradlew -p android connectedSoftwareSmokeAndroidTest --info --stacktrace
@@ -158,6 +161,8 @@ jobs:
         timeout-minutes: 3
         env:
           ANDROID_SERIAL: ${{ steps.boot-emulator.outputs.serial }}
+          SMOKE_SETUP_OUTCOME: ${{ steps.confirm-immersive.outcome }}
+          SMOKE_INSTRUMENTATION_OUTCOME: ${{ steps.run-smoke.outcome }}
         run: python3 .github/scripts/capture_android_smoke_diagnostics.py
       - name: Upload API 36 smoke diagnostics
         if: always() && steps.capture-diagnostics.outputs.diagnostics-ready == 'true'

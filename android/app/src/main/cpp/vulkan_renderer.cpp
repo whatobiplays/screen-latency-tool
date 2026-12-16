@@ -863,7 +863,8 @@ bool VulkanRenderer::recreateSwapchain() {
     // that generation is proven retired, use the bounded surface-replacement path.
     const SwapchainRecreationPath recreationPath = chooseSwapchainRecreationPath(
         maintenancePresentFencesEnabled_, activeSwapchain_->retirementEvidence,
-        static_cast<std::uint32_t>(retiredSwapchains_.size()), surfaceReplacementRequired_);
+        static_cast<std::uint32_t>(retiredSwapchains_.size()),
+        surfaceReplacementState_.required());
     if (recreationPath == SwapchainRecreationPath::RetainAndFail) {
         acquiredImageResourcesRetained_ = true;
         failTerminal("swapchain-retirement-evidence-incomplete-resources-retained");
@@ -934,7 +935,6 @@ bool VulkanRenderer::replaceSurface() {
         return false;
     }
     if (!teardownSurface(false)) return false;
-    surfaceReplacementRequired_ = false;
     if (terminalFailure_) return false;
     if (!createSurface()) {
         failTerminal("android-surface-recreation-failed");
@@ -1012,7 +1012,7 @@ PresentationOperationResult VulkanRenderer::acquire(std::uint32_t frameSlot,
             if (!waitForPresentFence(*activeSwapchain_, *imageIndex,
                                      &presentFenceWaitResult,
                                      &hasPresentFenceWaitResult)) {
-                surfaceReplacementRequired_ = true;
+                surfaceReplacementState_.requireReplacement();
                 if (!releaseAcquiredImage(frameSlot, *imageIndex)) {
                     acquiredImageResourcesRetained_ = true;
                     failTerminal("present-fence-acquire-recovery-unavailable");
@@ -1037,7 +1037,7 @@ PresentationOperationResult VulkanRenderer::acquire(std::uint32_t frameSlot,
         return {PresentOutcome::OutOfDate, true, static_cast<std::int32_t>(result)};
     }
     if (result == VK_ERROR_SURFACE_LOST_KHR) {
-        surfaceReplacementRequired_ = true;
+        surfaceReplacementState_.requireReplacement();
         return {PresentOutcome::SurfaceLost, true, static_cast<std::int32_t>(result)};
     }
     logError("vkAcquireNextImageKHR", result);
@@ -1212,7 +1212,7 @@ PresentationOperationResult VulkanRenderer::present(std::uint32_t frameSlot,
         const std::int32_t resultCode = static_cast<std::int32_t>(result);
 
         if (result == VK_ERROR_SURFACE_LOST_KHR) {
-            surfaceReplacementRequired_ = true;
+            surfaceReplacementState_.requireReplacement();
         }
 
         if (recovery == PresentRecoveryPath::WaitForPresentFence) {
@@ -1458,6 +1458,7 @@ bool VulkanRenderer::teardownSurface(bool terminalTeardown) {
         surface_ = VK_NULL_HANDLE;
     }
     windowRecreationPending_ = false;
+    surfaceReplacementState_.onSurfaceTeardownResult(true);
     return true;
 }
 

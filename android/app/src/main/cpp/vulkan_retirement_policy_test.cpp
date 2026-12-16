@@ -9,6 +9,7 @@ int main() {
     using screen_latency::PresentQueueDisposition;
     using screen_latency::PresentRecoveryPath;
     using screen_latency::PresentRetirementEvidence;
+    using screen_latency::SurfaceReplacementState;
     using screen_latency::SwapchainRecreationPath;
     using screen_latency::classifyDeviceIdleResult;
     using screen_latency::chooseAcquiredImageRecoveryPath;
@@ -187,5 +188,31 @@ for (const std::int32_t fallbackResult : {
         coreDeferredRetirementProven(2, 1, 0xffffffffu, true)) {
         return 1;
     }
+
+    SurfaceReplacementState surfaceReplacement;
+    surfaceReplacement.requireReplacement();
+    assert(chooseSwapchainRecreationPath(
+               true, PresentRetirementEvidence::EveryQueuedPresentHasFence, 0,
+               surfaceReplacement.required()) == SwapchainRecreationPath::SurfaceReplacement);
+
+    // A failed Android surface teardown keeps the replacement requirement latched.
+    surfaceReplacement.onSurfaceTeardownResult(false);
+    assert(surfaceReplacement.required());
+    assert(chooseSwapchainRecreationPath(
+               true, PresentRetirementEvidence::EveryQueuedPresentHasFence, 0,
+               surfaceReplacement.required()) == SwapchainRecreationPath::SurfaceReplacement);
+
+    // Successful TERM_WINDOW teardown establishes the boundary for a fresh surface.
+    surfaceReplacement.onSurfaceTeardownResult(true);
+    assert(!surfaceReplacement.required());
+    assert(chooseSwapchainRecreationPath(
+               false, PresentRetirementEvidence::KnownQueuedPresentWithoutFence, 0,
+               surfaceReplacement.required()) == SwapchainRecreationPath::CoreDeferredRetirement);
+
+    // A later surface-loss event still selects replacement for the new generation.
+    surfaceReplacement.requireReplacement();
+    assert(chooseSwapchainRecreationPath(
+               false, PresentRetirementEvidence::EveryQueuedPresentHasFence, 0,
+               surfaceReplacement.required()) == SwapchainRecreationPath::SurfaceReplacement);
     return 0;
 }

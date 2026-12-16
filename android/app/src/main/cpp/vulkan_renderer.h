@@ -2,6 +2,7 @@
 
 #include "stimulus_state.h"
 #include "vulkan_maintenance_diagnostics.h"
+#include "vulkan_retirement_policy.h"
 
 #include <android/native_window.h>
 #include <atomic>
@@ -118,7 +119,7 @@ class VulkanRenderer final : public PresentationBackend {
     bool windowRecreationPending_ = false;
     bool retirementWaitTimedOut_ = false;
     bool terminalFailure_ = false;
-    bool surfaceReplacementRequired_ = false;
+    SurfaceReplacementState surfaceReplacementState_;
     bool maintenancePresentFencesEnabled_ = false;
     bool maintenanceUsesKhrName_ = false;
     bool instanceMaintenanceKhrEnabled_ = false;

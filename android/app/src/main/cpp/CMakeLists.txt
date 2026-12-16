@@ -98,6 +98,8 @@ else()
             "${CMAKE_CURRENT_SOURCE_DIR}"
         )
         target_link_libraries(renderer_process_admission_test PRIVATE Threads::Threads)
+        target_compile_definitions(renderer_process_admission_test PRIVATE
+            SCREEN_LATENCY_TESTING=1)
         screen_latency_enable_test_assertions(renderer_process_admission_test)
         add_test(NAME renderer_process_admission_test
             COMMAND renderer_process_admission_test)
