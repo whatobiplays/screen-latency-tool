@@ -35,19 +35,142 @@ jobs:
         run: |
           PLATFORMIO_CORE_DIR="${RUNNER_TEMP}/platformio-core" make check-firmware PLATFORMIO="${RUNNER_TEMP}/pio-venv/bin/pio"
   android:
-    name: Android / unit tests and debug build
+    name: Android / native, JVM, and API 36 smoke checks
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - name: Run deterministic native state tests
+        run: |
+          cmake -S android/app/src/main/cpp -B "${RUNNER_TEMP}/screen-latency-tool-native-tests" -DCMAKE_BUILD_TYPE=Debug
+          cmake --build "${RUNNER_TEMP}/screen-latency-tool-native-tests" --parallel
+          ctest --test-dir "${RUNNER_TEMP}/screen-latency-tool-native-tests" --output-on-failure
       - uses: actions/setup-java@dd06d9cba3e5552c54d9f8ea23572deb30010f7c # v6.0.0
         with:
           distribution: temurin
           java-version: '21'
           cache: gradle
-          cache-dependency-path: android/gradle/wrapper/gradle-wrapper.properties
+          cache-dependency-path: |
+            android/settings.gradle.kts
+            android/build.gradle.kts
+            android/app/build.gradle.kts
+            android/probe/build.gradle.kts
+            android/gradle.properties
+            android/gradle/wrapper/gradle-wrapper.properties
       - uses: android-actions/setup-android@651bceb6f9ca583f16b8d75b62c36ded2ae6fc9c # v4.0.0
         with:
-          packages: 'platforms;android-36 build-tools;36.0.0'
-      - name: Run Android and JVM tests and build the probe
-        run: ./android/gradlew -p android test assembleDebug
+          # setup-android v4 tokenizes this input on spaces.
+          packages: >-
+            platforms;android-36
+            build-tools;36.0.0
+            ndk;28.2.13676358
+            cmake;3.22.1
+            emulator
+            system-images;android-36;google_apis;x86_64
+      - name: Run Android and JVM tests and build the app
+        run: ./android/gradlew -p android test assembleDebug assembleRelease --info --stacktrace
+      - name: Enable KVM group permissions
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+      - name: Create a temporary API 36 emulator
+        env:
+          ANDROID_AVD_HOME: ${{ runner.temp }}/screen-latency-tool-avd
+        run: |
+          mkdir -p "${ANDROID_AVD_HOME}"
+          printf 'no\n' | avdmanager create avd \
+            --name screen-latency-api36 \
+            --package 'system-images;android-36;google_apis;x86_64' \
+            --device pixel_2 \
+            --force
+      - name: Boot the API 36 emulator
+        id: boot-emulator
+        env:
+          ANDROID_AVD_HOME: ${{ runner.temp }}/screen-latency-tool-avd
+        run: |
+          emulator_path="${ANDROID_HOME}/emulator/emulator"
+          if [ ! -x "${emulator_path}" ]; then
+            echo "Android emulator binary is missing: ${emulator_path}"
+            exit 1
+          fi
+          emulator_log="${RUNNER_TEMP}/screen-latency-tool-emulator.log"
+          : > "${emulator_log}"
+          if ! "${emulator_path}" -accel-check; then
+            echo "API 36 emulator hardware acceleration is unavailable to this runner."
+            exit 1
+          fi
+          nohup setsid "${emulator_path}" -avd screen-latency-api36 -no-window -no-audio -no-boot-anim \
+            -gpu swiftshader_indirect -no-snapshot -wipe-data \
+            > "${emulator_log}" 2>&1 </dev/null &
+          if timeout 300 bash -c '
+            set -e
+            adb wait-for-device
+            until [ "$(adb shell getprop sys.boot_completed 2>/dev/null | tr -d "\r")" = "1" ]; do sleep 2; done
+          '; then
+            :
+          else
+            readiness_status=$?
+            if [ "${readiness_status}" -eq 124 ]; then
+              echo "API 36 emulator did not become ready within 300 seconds."
+            else
+              echo "API 36 emulator readiness command failed with exit code ${readiness_status}."
+            fi
+            tail -n 120 "${RUNNER_TEMP}/screen-latency-tool-emulator.log" || true
+            adb devices -l || true
+            exit 1
+          fi
+          if timeout 30 adb shell wm dismiss-keyguard; then
+            :
+          else
+            keyguard_status=$?
+            echo "API 36 emulator keyguard dismissal failed with exit code ${keyguard_status}."
+            tail -n 120 "${RUNNER_TEMP}/screen-latency-tool-emulator.log" || true
+            adb devices -l || true
+            exit 1
+          fi
+          mapfile -t matching_serials < <(
+            while read -r candidate state _; do
+              if [[ "${candidate}" =~ ^emulator-[0-9]+$ && "${state}" == "device" ]]; then
+                avd_name="$(timeout 10 adb -s "${candidate}" emu avd name 2>/dev/null | sed -n '1{s/\r$//;p;}')"
+                if [ "${avd_name}" = "screen-latency-api36" ]; then
+                  printf '%s\n' "${candidate}"
+                fi
+              fi
+            done < <(adb devices)
+          )
+          if [ "${#matching_serials[@]}" -ne 1 ]; then
+            echo "Expected exactly one ready screen-latency-api36 emulator; found ${#matching_serials[@]}."
+            exit 1
+          fi
+          echo "serial=${matching_serials[0]}" >> "${GITHUB_OUTPUT}"
+      - name: Confirm immersive mode on the verified smoke AVD
+        id: confirm-immersive
+        env:
+          ANDROID_SERIAL: ${{ steps.boot-emulator.outputs.serial }}
+          SMOKE_SETUP_TRANSCRIPT_PATH: ${{ runner.temp }}/screen-latency-tool-setup-transcript.txt
+        run: bash .github/scripts/prepare_smoke_immersive_confirmation.sh
+      - name: Run the bounded GameActivity and Vulkan integration smoke
+        id: run-smoke
+        env:
+          ANDROID_SERIAL: ${{ steps.boot-emulator.outputs.serial }}
+        run: ./android/gradlew -p android connectedSoftwareSmokeAndroidTest --info --stacktrace
+      - name: Capture API 36 smoke diagnostics
+        id: capture-diagnostics
+        if: always()
+        timeout-minutes: 3
+        env:
+          ANDROID_SERIAL: ${{ steps.boot-emulator.outputs.serial }}
+          SMOKE_SETUP_OUTCOME: ${{ steps.confirm-immersive.outcome }}
+          SMOKE_INSTRUMENTATION_OUTCOME: ${{ steps.run-smoke.outcome }}
+        run: python3 .github/scripts/capture_android_smoke_diagnostics.py
+      - name: Upload API 36 smoke diagnostics
+        if: always() && steps.capture-diagnostics.outputs.diagnostics-ready == 'true'
+        timeout-minutes: 5
+        uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f # v7.0.0
+        with:
+          name: api36-gameactivity-vulkan-diagnostics-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/screen-latency-tool-diagnostics
+          if-no-files-found: error
+          retention-days: 7
+          compression-level: 6

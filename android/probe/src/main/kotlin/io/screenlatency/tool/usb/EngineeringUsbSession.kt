@@ -75,6 +75,8 @@ class EngineeringUsbSession internal constructor(
         pollIntervalMs: Long = DEFAULT_POLL_INTERVAL_MS,
         clock: MonotonicClock = SystemMonotonicClock,
         sleeper: ProbeSleeper = ThreadProbeSleeper,
+        onBeforeFirstPulseOut: () -> Unit = {},
+        onValidatedSessionBeforeFirstPulseOut: (EngineeringInfo) -> Unit = {},
         onSequenceAccepted: (Long) -> Unit = {},
         onProgress: (PulseUpdate, EngineeringInfo?) -> Unit = { _, _ -> },
     ): PulseRunResult {
@@ -115,6 +117,11 @@ class EngineeringUsbSession internal constructor(
                 durationMs = durationMs,
             ),
             )
+            // The callback runs once, after durable request-ID allocation and
+            // immediately before the first E002 OUT. Empty-response retries
+            // replay the same request and never re-arm the stimulus generation.
+            onBeforeFirstPulseOut()
+            onValidatedSessionBeforeFirstPulseOut(identityInfo)
             val pressResponse = exchange(pressRequest)
             if (pressResponse.status == ProtocolStatus.BUSY) {
                 onProgress(PulseUpdate.Busy, null)

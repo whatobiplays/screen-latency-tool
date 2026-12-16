@@ -1,30 +1,59 @@
 package io.screenlatency.tool
 
-import android.app.Activity
 import android.app.AlertDialog
+import android.os.Handler
+import android.os.Looper
 import android.os.Bundle
+import android.os.SystemClock
+import android.provider.Settings
 import android.util.TypedValue
 import android.view.InputEvent
 import android.view.KeyEvent
 import android.view.MotionEvent
+import android.view.View
 import android.view.ViewGroup
+import android.view.WindowInsets
+import android.view.WindowManager
 import android.widget.Button
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
+import java.util.concurrent.atomic.AtomicLong
+import com.google.androidgamesdk.GameActivity
 import io.screenlatency.tool.usb.AndroidUsbVendorProbe
 import io.screenlatency.tool.usb.EngineeringInfo
 import io.screenlatency.tool.usb.EngineeringPulseListener
 import io.screenlatency.tool.usb.GamepadEventResult
 import io.screenlatency.tool.usb.GamepadIdentityGuard
+import io.screenlatency.tool.usb.NativeStimulusPreflight
 import io.screenlatency.tool.usb.PulseRunResult
 import io.screenlatency.tool.usb.PulseUpdate
 import io.screenlatency.tool.usb.ProbeConnectResult
 import io.screenlatency.tool.usb.ProbeDiscovery
 import io.screenlatency.tool.usb.UsbCandidate
 
+private const val SAVED_NATIVE_DIAGNOSTICS = "native_diagnostics"
+private const val SAVED_NATIVE_ATTEMPT_SUMMARY = "native_attempt_summary"
+private const val MAX_SAVED_NATIVE_DIAGNOSTICS_CHARS = 16_384
+private const val NATIVE_INPUT_READINESS_TIMEOUT_MS = 2_000L
+private const val IMMERSIVE_MODE_CONFIRMATION_SETTING = "immersive_mode_confirmations"
+private const val IMMERSIVE_MODE_CONFIRMATION_CONFIRMED = "confirmed"
+private val PROCESS_OPERATION_GENERATION = AtomicLong()
+
+private fun nextOperationGeneration(restoredAttemptSummary: String = ""): Long {
+    while (true) {
+        val previous = PROCESS_OPERATION_GENERATION.get()
+        val next = nextNativeOperationGeneration(
+            lastIssuedGeneration = previous,
+            restoredAttemptSummary = restoredAttemptSummary,
+            uptimeNanos = System.nanoTime(),
+        )
+        if (PROCESS_OPERATION_GENERATION.compareAndSet(previous, next)) return next
+    }
+}
+
 /** Hosts the manual USB discovery, pulse, and diagnostic screen. */
-class MainActivity : Activity() {
+class MainActivity : GameActivity() {
     private lateinit var probe: AndroidUsbVendorProbe
     private lateinit var connectionStatus: TextView
     private lateinit var pulseStatus: TextView
@@ -32,25 +61,68 @@ class MainActivity : Activity() {
     private lateinit var gamepadStatus: TextView
     private lateinit var connectButton: Button
     private lateinit var pulseButton: Button
+    private lateinit var stimulusButton: Button
     private lateinit var requestIdRecoveryButton: Button
     private lateinit var cancelButton: Button
+    private lateinit var diagnosticOverlay: ScrollView
+
+    private val mainHandler = Handler(Looper.getMainLooper())
 
     private var connected = false
     private var connectionPending = false
     private var pulseRunning = false
     private var pulseAllowed = true
-    private var operationGeneration = 0L
-    private var probeClosed = false
+    @Volatile private var operationGeneration = nextOperationGeneration()
+    @Volatile private var probeClosed = false
+    @Volatile private var nativeInputMode = false
+    private var nativeInputDrainRequested = false
+    private var softwareSmokeMode = false
+    private var softwareSmokeReadinessRequested = false
+    private var softwareSmokeAttemptArmed = false
+    private var softwareSmokeArmTimestampUptimeNs = 0L
+    private var softwareSmokeImmersiveConfirmationDeniedForTest = false
+    private var originalSystemUiVisibility = 0
+    private var restoredNativeDiagnostics = ""
+    private var restoredNativeAttemptSummary = ""
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        restoredNativeDiagnostics = savedInstanceState
+            ?.getString(SAVED_NATIVE_DIAGNOSTICS)
+            .orEmpty()
+        restoredNativeAttemptSummary = savedInstanceState
+            ?.getString(SAVED_NATIVE_ATTEMPT_SUMMARY)
+            .orEmpty()
+        operationGeneration = nextOperationGeneration(restoredNativeAttemptSummary)
         probe = AndroidUsbVendorProbe(applicationContext)
-        setContentView(createContent())
+        originalSystemUiVisibility = window.decorView.systemUiVisibility
+        diagnosticOverlay = createContent()
+        addContentView(
+            diagnosticOverlay,
+            ViewGroup.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT,
+            ),
+        )
         updateControls()
     }
 
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+        if (nativeInputMode && event.keyCode == KeyEvent.KEYCODE_BACK &&
+            event.action == KeyEvent.ACTION_DOWN
+        ) {
+            cancelAndDisconnect()
+            return true
+        }
         if (isGamepadEvent(event)) {
+            if (nativeInputMode) {
+                observeGamepadEvent(event)
+                return when (event.action) {
+                    KeyEvent.ACTION_DOWN -> super.onKeyDown(event.keyCode, event)
+                    KeyEvent.ACTION_UP -> super.onKeyUp(event.keyCode, event)
+                    else -> super.dispatchKeyEvent(event)
+                }
+            }
             observeGamepadEvent(event)
             return true
         }
@@ -59,6 +131,7 @@ class MainActivity : Activity() {
 
     override fun dispatchGenericMotionEvent(event: MotionEvent): Boolean {
         if (isGamepadEvent(event)) {
+            if (nativeInputMode) return super.dispatchGenericMotionEvent(event)
             observeGamepadEvent(event)
             return true
         }
@@ -66,10 +139,50 @@ class MainActivity : Activity() {
     }
 
     override fun onDestroy() {
-        operationGeneration++
+        val destroyedGeneration = operationGeneration
+        operationGeneration = nextOperationGeneration()
         probeClosed = true
+        if (::probe.isInitialized) {
+            NativeStimulusBridge.invalidateAttemptForGeneration(destroyedGeneration)
+            if (softwareSmokeMode) NativeStimulusBridge.setSoftwareSmokeMode(false)
+        }
         probe.close()
         super.onDestroy()
+    }
+
+    override fun onPause() {
+        if (nativeInputMode && !softwareSmokeMode) cancelAndDisconnect()
+        super.onPause()
+    }
+
+    override fun onSaveInstanceState(outState: Bundle) {
+        if (::probe.isInitialized && (pulseRunning || softwareSmokeMode)) {
+            NativeStimulusBridge.invalidateAttemptForGeneration(operationGeneration)
+            val matcherResult = probe.finishNativeStimulusAttempt(operationGeneration)
+            if (matcherResult != null) {
+                restoredNativeDiagnostics = "$restoredNativeDiagnostics\nandroid_matcher_result=$matcherResult"
+            }
+        }
+        val currentDiagnostics = if (::probe.isInitialized) {
+            NativeStimulusBridge.attemptDiagnostics()
+        } else "native_runtime=unavailable"
+        val currentAttemptSummary = if (::probe.isInitialized) {
+            NativeStimulusBridge.attemptSummary()
+        } else ""
+        restoredNativeAttemptSummary = mergeNativeAttemptSummaries(
+            restoredNativeAttemptSummary,
+            currentAttemptSummary,
+        )
+        val matcherDiagnostics = if (::gamepadStatus.isInitialized) {
+            "android_gamepad_diagnostic=${gamepadStatus.text}"
+        } else ""
+        restoredNativeDiagnostics = listOf(restoredNativeDiagnostics, currentDiagnostics, matcherDiagnostics)
+            .filter { it.isNotBlank() }
+            .joinToString("\n")
+            .takeLast(MAX_SAVED_NATIVE_DIAGNOSTICS_CHARS)
+        outState.putString(SAVED_NATIVE_DIAGNOSTICS, restoredNativeDiagnostics)
+        outState.putString(SAVED_NATIVE_ATTEMPT_SUMMARY, restoredNativeAttemptSummary)
+        super.onSaveInstanceState(outState)
     }
 
     private fun createContent(): ScrollView {
@@ -100,6 +213,18 @@ class MainActivity : Activity() {
         }
         content.addView(pulseButton, buttonLayout(top = 8))
 
+        stimulusButton = button("Run 250 ms Vulkan stimulus") {
+            runNativeStimulus()
+        }
+        content.addView(stimulusButton, buttonLayout(top = 8))
+        content.addView(
+            label(
+                "This software path presents a fullscreen SDR black/white stimulus. It does not measure display response or replace physical qualification.",
+                13f,
+                top = 4,
+            ),
+        )
+
         cancelButton = button("Cancel / disconnect") {
             cancelAndDisconnect()
         }
@@ -126,6 +251,8 @@ class MainActivity : Activity() {
 
         return ScrollView(this).apply {
             isFillViewport = true
+            isFocusable = false
+            isFocusableInTouchMode = false
             addView(
                 content,
                 ViewGroup.LayoutParams(
@@ -137,7 +264,7 @@ class MainActivity : Activity() {
     }
 
     private fun discoverAndConnect() {
-        val generation = ++operationGeneration
+        val generation = nextOperationGeneration().also { operationGeneration = it }
         connectionPending = true
         pulseAllowed = true
         connectionStatus.text = "Checking connected USB devices…"
@@ -193,7 +320,7 @@ class MainActivity : Activity() {
 
     private fun runPulse() {
         if (!connected || !pulseAllowed || pulseRunning) return
-        val generation = ++operationGeneration
+        val generation = nextOperationGeneration().also { operationGeneration = it }
         pulseRunning = true
         pulseStatus.text = "Pulse: starting 10 ms request…"
         engineeringInfo.text = "ENGINEERING_INFO: waiting for the first lifecycle snapshot"
@@ -235,6 +362,314 @@ class MainActivity : Activity() {
         })
     }
 
+    private fun runNativeStimulus() {
+        if (!connected || !pulseAllowed || pulseRunning || nativeInputMode) return
+        val generation = nextOperationGeneration().also { operationGeneration = it }
+        pulseRunning = true
+        nativeInputMode = true
+        nativeInputDrainRequested = false
+        pulseStatus.text = "Native stimulus: preparing the continuous Vulkan surface…"
+        updateControls()
+        enterStimulusPresentationMode()
+
+        probe.runNativeStimulusPulse(
+            durationMs = DEFAULT_NATIVE_STIMULUS_MS,
+            attemptGeneration = generation,
+            armNativeAttempt = { preflight: NativeStimulusPreflight ->
+                if (!isCurrent(generation) || !nativeInputMode) {
+                    throw IllegalStateException("The native stimulus generation was cancelled before E002")
+                }
+                if (!NativeStimulusBridge.requestInputReadinessAndWait(
+                        generation,
+                        NATIVE_INPUT_READINESS_TIMEOUT_MS,
+                    )
+                ) {
+                    throw IllegalStateException("Native GameActivity input was not drained before E002")
+                }
+                if (!isCurrent(generation) || !nativeInputMode) return@runNativeStimulusPulse false
+                NativeStimulusBridge.armAttempt(
+                    generation,
+                    System.nanoTime(),
+                    preflight.fixtureLifecycleGeneration,
+                    preflight.usbSessionGeneration,
+                )
+            },
+            onSequenceAcceptedImmediately = { sequence ->
+                if (!isCurrent(generation) ||
+                    !NativeStimulusBridge.acknowledgeSequence(generation, sequence)
+                ) {
+                    throw IllegalStateException("The native stimulus rejected the fixture sequence")
+                }
+            },
+            onFixtureLifecycleInvalidated = { boundGeneration ->
+                NativeStimulusBridge.invalidateAttemptForGeneration(boundGeneration)
+            },
+            listener = object : EngineeringPulseListener {
+                override fun onProgress(update: PulseUpdate, information: EngineeringInfo?) {
+                    if (!isCurrent(generation)) return
+                    pulseStatus.text = "Native stimulus USB lifecycle: $update"
+                    if (information != null) showEngineeringInfo(information)
+                }
+
+                override fun onSequenceAccepted(sequence: Long) {
+                    if (isCurrent(generation)) {
+                        pulseStatus.text = "Native stimulus sequence $sequence accepted"
+                    }
+                }
+
+                override fun onGamepadEventDiagnostics(result: GamepadEventResult) {
+                    if (isCurrent(generation)) showGamepadResult(result)
+                }
+
+                override fun onFinished(result: Result<PulseRunResult>) {
+                    if (!isCurrent(generation)) return
+                    val terminal = result.getOrNull()
+                    if (terminal == PulseRunResult.Completed) {
+                        if (!NativeStimulusBridge.finishUsbAttempt(
+                                generation,
+                                true,
+                                SystemClock.uptimeMillis(),
+                            )
+                        ) {
+                            finishNativeStimulus(success = false, detail = "USB completion belonged to a stale native generation")
+                            return
+                        }
+                        awaitNativeReconciliation(
+                            generation = generation,
+                            deadlineUptimeMs = SystemClock.uptimeMillis() + NATIVE_RECONCILIATION_UI_TIMEOUT_MS,
+                        )
+                    } else {
+                        NativeStimulusBridge.finishUsbAttempt(generation, false, SystemClock.uptimeMillis())
+                        val failure = result.exceptionOrNull()?.let {
+                            it.message ?: it.javaClass.simpleName
+                        } ?: "fixture pulse did not complete: $terminal"
+                        finishNativeStimulus(success = false, detail = failure)
+                    }
+                }
+            },
+        )
+    }
+
+    private fun awaitNativeReconciliation(generation: Long, deadlineUptimeMs: Long) {
+        if (!isCurrent(generation)) return
+        val snapshot = NativeStimulusBridge.attemptSnapshot()
+        val phase = snapshot.takeIf { it.available }?.phase
+        if (phase != PHASE_INVALID && phase != PHASE_SEALED &&
+            snapshot.readyForInputDrain &&
+            !nativeInputDrainRequested
+        ) {
+            // Stop routing further gamepad events through GameActivity on the UI
+            // thread, then let its native looper validate everything already queued.
+            nativeInputMode = false
+            nativeInputDrainRequested = true
+            if (!NativeStimulusBridge.requestInputDrain(generation)) {
+                NativeStimulusBridge.invalidateAttemptForGeneration(generation)
+                finishNativeStimulus(success = false, detail = "Native input queue could not be drained")
+                return
+            }
+        }
+        when (phase) {
+            PHASE_SEALED -> finishNativeStimulus(
+                success = true,
+                detail = "Fixture sequence completed with native white and later black FIFO presents",
+            )
+            PHASE_INVALID -> finishNativeStimulus(
+                success = false,
+                detail = "Native attempt invalidated (reason ${snapshot.failure})",
+            )
+            else -> if (SystemClock.uptimeMillis() >= deadlineUptimeMs) {
+                NativeStimulusBridge.invalidateAttemptForGeneration(generation)
+                finishNativeStimulus(success = false, detail = "Native reconciliation did not seal in time")
+            } else {
+                mainHandler.postDelayed(
+                    { awaitNativeReconciliation(generation, deadlineUptimeMs) },
+                    NATIVE_STATUS_POLL_INTERVAL_MS,
+                )
+            }
+        }
+    }
+
+    private fun finishNativeStimulus(success: Boolean, detail: String) {
+        probe.finishNativeStimulusAttempt(operationGeneration)?.let(::showGamepadResult)
+        nativeInputMode = false
+        pulseRunning = false
+        connected = false
+        pulseAllowed = false
+        diagnosticOverlay.visibility = View.VISIBLE
+        window.decorView.systemUiVisibility = originalSystemUiVisibility
+        connectionStatus.text = "USB session ended. Discover again before another pulse."
+        val resultText = if (success) "Native stimulus software check passed: $detail" else "Native stimulus invalid: $detail"
+        pulseStatus.text = "$resultText\n${displayModeDiagnostic()}\n${softwareSmokeDiagnosticsForTest()}"
+        updateControls()
+    }
+
+    private fun enterStimulusPresentationMode() {
+        diagnosticOverlay.visibility = View.GONE
+        window.decorView.systemUiVisibility = (
+            View.SYSTEM_UI_FLAG_FULLSCREEN or
+                View.SYSTEM_UI_FLAG_HIDE_NAVIGATION or
+                View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY or
+                View.SYSTEM_UI_FLAG_LAYOUT_STABLE or
+                View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN or
+                View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION
+            )
+    }
+
+    private fun leaveStimulusPresentationMode() {
+        diagnosticOverlay.visibility = View.VISIBLE
+        window.decorView.systemUiVisibility = originalSystemUiVisibility
+    }
+
+    /** Called by the native GameActivity loop to revalidate the live fixture association. */
+    fun associateNativeGamepadEvent(deviceId: Int, source: Int, fromSystem: Boolean): Boolean =
+        !probeClosed && ::probe.isInitialized &&
+            probe.associateNativeGamepadEvent(deviceId, source, fromSystem)
+
+    /** Releases the generation-specific waiter without taking the USB coordinator lock. */
+    fun onNativeInputReadinessAcknowledged(generation: Long) {
+        NativeStimulusBridge.onNativeInputReadinessAcknowledged(generation)
+    }
+
+    fun softwareSmokeWindowFocusedForTest(): Boolean =
+        BuildConfig.SOFTWARE_SMOKE_ENABLED && window.decorView.hasWindowFocus()
+
+    fun startSoftwareSmokeForTest(): Boolean {
+        if (!BuildConfig.SOFTWARE_SMOKE_ENABLED || softwareSmokeMode ||
+            !window.decorView.hasWindowFocus() || !softwareSmokeImmersiveConfirmationEstablishedForTest()
+        ) return false
+        softwareSmokeMode = true
+        nativeInputMode = true
+        nativeInputDrainRequested = false
+        NativeStimulusBridge.setSoftwareSmokeMode(true)
+        enterStimulusPresentationMode()
+        return true
+    }
+
+    fun recreateNativeSurfaceForTest(): Boolean =
+        softwareSmokeMode && BuildConfig.SOFTWARE_SMOKE_ENABLED &&
+            NativeStimulusBridge.requestSurfaceRecreationForTest()
+
+    /** Starts an isolated software-only attempt for the API 36 framework input smoke test. */
+    fun beginSoftwareSmokeForTest(): Boolean {
+        if (!softwareSmokeMode || !BuildConfig.SOFTWARE_SMOKE_ENABLED ||
+            !softwareSmokeImmersiveConfirmationEstablishedForTest()
+        ) return false
+        nativeInputMode = true
+        nativeInputDrainRequested = false
+        val generation = nextOperationGeneration().also { operationGeneration = it }
+        pulseRunning = true
+        softwareSmokeAttemptArmed = false
+        softwareSmokeArmTimestampUptimeNs = 0L
+        softwareSmokeReadinessRequested = NativeStimulusBridge.requestInputReadiness(generation)
+        if (!softwareSmokeReadinessRequested) {
+            pulseRunning = false
+            nativeInputMode = false
+        }
+        return softwareSmokeReadinessRequested
+    }
+
+    fun softwareSmokeInputReadinessAcknowledgedForTest(): Boolean =
+        softwareSmokeReadinessRequested &&
+            NativeStimulusBridge.inputReadinessAcknowledged(operationGeneration)
+
+    /** Reads the confirmation value established by the disposable-emulator smoke setup. */
+    fun softwareSmokeImmersiveConfirmationEstablishedForTest(): Boolean =
+        BuildConfig.SOFTWARE_SMOKE_ENABLED &&
+            !softwareSmokeImmersiveConfirmationDeniedForTest &&
+            Settings.Secure.getString(contentResolver, IMMERSIVE_MODE_CONFIRMATION_SETTING) ==
+            IMMERSIVE_MODE_CONFIRMATION_CONFIRMED
+
+    /** Forces the smoke-only confirmation gate to reject an attempt in deterministic tests. */
+    fun setSoftwareSmokeImmersiveConfirmationDeniedForTest(denied: Boolean) {
+        if (BuildConfig.SOFTWARE_SMOKE_ENABLED) {
+            softwareSmokeImmersiveConfirmationDeniedForTest = denied
+        }
+    }
+
+    /** Arms only after native input drain and a confirmed, focused fullscreen window. */
+    fun armSoftwareSmokeAfterReadinessForTest(): Boolean {
+        if (!softwareSmokeInputReadinessAcknowledgedForTest() || softwareSmokeAttemptArmed ||
+            !softwareSmokeImmersiveConfirmationEstablishedForTest() ||
+            !softwareSmokeFullscreenReadyForTest()
+        ) return false
+        val armedAtUptimeNs = System.nanoTime()
+        softwareSmokeAttemptArmed = NativeStimulusBridge.beginSoftwareSmoke(
+            operationGeneration,
+            armedAtUptimeNs,
+        )
+        softwareSmokeArmTimestampUptimeNs = if (softwareSmokeAttemptArmed) armedAtUptimeNs else 0L
+        return softwareSmokeAttemptArmed
+    }
+
+    /** Returns the exact monotonic timestamp accepted by native for this smoke attempt. */
+    fun softwareSmokeArmTimestampUptimeNsForTest(): Long =
+        if (BuildConfig.SOFTWARE_SMOKE_ENABLED && softwareSmokeAttemptArmed) {
+            softwareSmokeArmTimestampUptimeNs
+        } else {
+            0L
+        }
+
+    fun acknowledgeSoftwareSmokeForTest(): Boolean =
+        softwareSmokeMode && BuildConfig.SOFTWARE_SMOKE_ENABLED &&
+            NativeStimulusBridge.acknowledgeSoftwareSmokeForTest()
+
+    fun softwareSmokeFullscreenReadyForTest(): Boolean {
+        if (!softwareSmokeMode || !BuildConfig.SOFTWARE_SMOKE_ENABLED) return false
+        val insets = window.decorView.rootWindowInsets ?: return false
+        return window.decorView.hasWindowFocus() &&
+            !insets.isVisible(WindowInsets.Type.systemBars())
+    }
+
+    fun softwareSmokeFullscreenDiagnosticsForTest(): String {
+        val insets = window.decorView.rootWindowInsets
+        return "focused=${window.decorView.hasWindowFocus()} " +
+            "system_ui_visibility=0x${window.decorView.systemUiVisibility.toString(16)} " +
+            "system_bars_visible=${insets?.isVisible(WindowInsets.Type.systemBars())} " +
+            "status_bar_visible=${insets?.isVisible(WindowInsets.Type.statusBars())} " +
+            "navigation_bar_visible=${insets?.isVisible(WindowInsets.Type.navigationBars())} " +
+            "decor=${window.decorView.width}x${window.decorView.height}"
+    }
+
+    fun softwareSmokeSnapshotForTest(): NativeAttemptSnapshot {
+        val snapshot = NativeStimulusBridge.attemptSnapshot()
+        if (!nativeInputDrainRequested &&
+            snapshot.available && snapshot.readyForInputDrain
+        ) {
+            nativeInputMode = false
+            nativeInputDrainRequested = true
+            if (!NativeStimulusBridge.requestInputDrain(operationGeneration)) {
+                NativeStimulusBridge.invalidateAttemptForGeneration(operationGeneration)
+            }
+        }
+        return snapshot
+    }
+
+    fun softwareSmokeDiagnosticsForTest(): String =
+        listOf(
+            restoredNativeDiagnostics,
+            restoredNativeAttemptSummary,
+            if (BuildConfig.SOFTWARE_SMOKE_ENABLED) {
+                "smoke_arm_timestamp_uptime_ns=$softwareSmokeArmTimestampUptimeNs"
+            } else {
+                ""
+            },
+            displayModeDiagnostic(),
+            NativeStimulusBridge.attemptDiagnostics(),
+        ).filter { it.isNotBlank() }.joinToString("\n")
+
+    fun finishSoftwareSmokeForTest(): Boolean = softwareSmokeMode && BuildConfig.SOFTWARE_SMOKE_ENABLED &&
+        NativeStimulusBridge.finishUsbAttempt(
+            operationGeneration,
+            true,
+            SystemClock.uptimeMillis(),
+        )
+
+    @Suppress("DEPRECATION")
+    private fun displayModeDiagnostic(): String {
+        val mode = windowManager.defaultDisplay.mode
+        return "android_display_mode=${mode.modeId},${mode.physicalWidth}x${mode.physicalHeight}@${mode.refreshRate}Hz"
+    }
+
     private fun confirmManualRequestIdRecovery() {
         if (!connected || connectionPending || pulseRunning || probeClosed) return
         AlertDialog.Builder(this)
@@ -257,7 +692,11 @@ class MainActivity : Activity() {
     }
 
     private fun cancelAndDisconnect() {
-        operationGeneration++
+        val cancelledGeneration = operationGeneration
+        operationGeneration = nextOperationGeneration()
+        if (nativeInputMode) NativeStimulusBridge.invalidateAttemptForGeneration(cancelledGeneration)
+        nativeInputMode = false
+        leaveStimulusPresentationMode()
         probe.cancel()
         connected = false
         connectionPending = false
@@ -315,6 +754,7 @@ class MainActivity : Activity() {
     private fun updateControls() {
         connectButton.isEnabled = !connectionPending && !connected && !pulseRunning && !probeClosed
         pulseButton.isEnabled = connected && pulseAllowed && !connectionPending && !pulseRunning && !probeClosed
+        stimulusButton.isEnabled = connected && pulseAllowed && !connectionPending && !pulseRunning && !probeClosed
         requestIdRecoveryButton.isEnabled = connected && !connectionPending && !pulseRunning && !probeClosed
         cancelButton.isEnabled = (connectionPending || connected || pulseRunning) && !probeClosed
     }
@@ -341,4 +781,16 @@ class MainActivity : Activity() {
 
     private fun dp(value: Int): Int =
         (value * resources.displayMetrics.density + 0.5f).toInt()
+
+    companion object {
+        init {
+            System.loadLibrary("screen_latency")
+        }
+
+        private const val DEFAULT_NATIVE_STIMULUS_MS = 250
+        private const val NATIVE_RECONCILIATION_UI_TIMEOUT_MS = 500L
+        private const val NATIVE_STATUS_POLL_INTERVAL_MS = 16L
+        private const val PHASE_SEALED = 4
+        private const val PHASE_INVALID = 5
+    }
 }
