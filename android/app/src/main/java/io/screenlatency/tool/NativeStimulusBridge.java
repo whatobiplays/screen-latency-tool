@@ -50,7 +50,13 @@ public final class NativeStimulusBridge {
         if (acknowledgement != null) acknowledgement.countDown();
     }
 
+    static final int SOFTWARE_SMOKE_TRACE_INPUT_DRAIN_READY_OBSERVED = 1;
+    static final int SOFTWARE_SMOKE_TRACE_BLACK_FRAME_FLAG_OBSERVED = 2;
+
     public static native boolean requestInputDrain(long generation);
+
+    static native void recordSoftwareSmokeObservation(
+            long generation, int stage, long observedAtUptimeNs);
 
     public static native void invalidateAttempt();
 

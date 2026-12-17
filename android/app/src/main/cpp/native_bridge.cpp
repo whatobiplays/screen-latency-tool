@@ -105,6 +105,17 @@ Java_io_screenlatency_tool_NativeStimulusBridge_requestInputDrain(JNIEnv*, jclas
 }
 
 extern "C" JNIEXPORT void JNICALL
+Java_io_screenlatency_tool_NativeStimulusBridge_recordSoftwareSmokeObservation(
+    JNIEnv*, jclass, jlong generation, jint stage, jlong observedAtUptimeNs) {
+    const auto runtime = screen_latency::activeRuntime();
+    if (runtime != nullptr && generation > 0 && observedAtUptimeNs >= 0) {
+        runtime->recordSoftwareSmokeObservation(
+            static_cast<std::uint64_t>(generation), static_cast<int>(stage),
+            static_cast<std::int64_t>(observedAtUptimeNs));
+    }
+}
+
+extern "C" JNIEXPORT void JNICALL
 Java_io_screenlatency_tool_NativeStimulusBridge_invalidateAttempt(JNIEnv*, jclass) {
     if (const auto runtime = screen_latency::activeRuntime()) runtime->invalidateAttempt();
 }

@@ -80,6 +80,8 @@ class MainActivity : GameActivity() {
     private var softwareSmokeReadinessRequested = false
     private var softwareSmokeAttemptArmed = false
     private var softwareSmokeArmTimestampUptimeNs = 0L
+    private var softwareSmokeReadinessObservedGeneration = 0L
+    private var softwareSmokeBlackFlagObservedGeneration = 0L
     private var softwareSmokeImmersiveConfirmationDeniedForTest = false
     private var originalSystemUiVisibility = 0
     private var restoredNativeDiagnostics = ""
@@ -632,6 +634,30 @@ class MainActivity : GameActivity() {
 
     fun softwareSmokeSnapshotForTest(): NativeAttemptSnapshot {
         val snapshot = NativeStimulusBridge.attemptSnapshot()
+        if (BuildConfig.SOFTWARE_SMOKE_ENABLED && snapshot.available &&
+            snapshot.generation > 0L
+        ) {
+            if (snapshot.readyForInputDrain &&
+                softwareSmokeReadinessObservedGeneration != snapshot.generation
+            ) {
+                NativeStimulusBridge.recordSoftwareSmokeObservation(
+                    snapshot.generation,
+                    NativeStimulusBridge.SOFTWARE_SMOKE_TRACE_INPUT_DRAIN_READY_OBSERVED,
+                    System.nanoTime(),
+                )
+                softwareSmokeReadinessObservedGeneration = snapshot.generation
+            }
+            if (snapshot.blackPresentedAfterWhite &&
+                softwareSmokeBlackFlagObservedGeneration != snapshot.generation
+            ) {
+                NativeStimulusBridge.recordSoftwareSmokeObservation(
+                    snapshot.generation,
+                    NativeStimulusBridge.SOFTWARE_SMOKE_TRACE_BLACK_FRAME_FLAG_OBSERVED,
+                    System.nanoTime(),
+                )
+                softwareSmokeBlackFlagObservedGeneration = snapshot.generation
+            }
+        }
         if (!nativeInputDrainRequested &&
             snapshot.available && snapshot.readyForInputDrain
         ) {

@@ -78,17 +78,46 @@ void NativeRuntime::run() {
             if (drainInputBeforeReadinessAcknowledgement(
                     stimulusState_, readinessGeneration,
                     [this]() { processInputBuffer(); })) {
+#if defined(SCREEN_LATENCY_TEST_SMOKE)
+                inputReadinessAcknowledgedAtUptimeNsForSmoke_.store(
+                    uptimeNanos(), std::memory_order_relaxed);
+                inputReadinessAcknowledgedGenerationForSmoke_.store(
+                    readinessGeneration, std::memory_order_release);
+#endif
                 notifyInputReadinessAcknowledged(readinessGeneration);
             }
         }
         const std::uint64_t drainGeneration =
             inputDrainGeneration_.exchange(0, std::memory_order_acq_rel);
         if (drainGeneration != 0) {
+#if defined(SCREEN_LATENCY_TEST_SMOKE)
+            stimulusState_.recordSoftwareSmokeTrace(
+                drainGeneration, SoftwareSmokeTraceStage::InputDrainGenerationConsumed,
+                uptimeNanos());
+            const std::uint64_t eventCountBeforeDrain =
+                nativeInputEventCount_.load(std::memory_order_relaxed);
+#endif
             // MainActivity first stops forwarding new key events. Drain again after
             // the looper wake so already queued GameActivity events are validated
             // before the state machine closes ingress and seals the attempt.
             processInputBuffer();
-            stimulusState_.closeInputIngressAfterDrain(drainGeneration, uptimeNanos());
+#if defined(SCREEN_LATENCY_TEST_SMOKE)
+            const std::uint64_t eventCountAfterDrain =
+                nativeInputEventCount_.load(std::memory_order_relaxed);
+            stimulusState_.recordSoftwareSmokeTrace(
+                drainGeneration, SoftwareSmokeTraceStage::InputEventsDrained,
+                uptimeNanos(), eventCountAfterDrain - eventCountBeforeDrain);
+#endif
+            const std::int64_t closeObservedAtUptimeNs = uptimeNanos();
+            const bool sealed = stimulusState_.closeInputIngressAfterDrain(
+                drainGeneration, closeObservedAtUptimeNs);
+#if defined(SCREEN_LATENCY_TEST_SMOKE)
+            stimulusState_.recordSoftwareSmokeTrace(
+                drainGeneration, SoftwareSmokeTraceStage::InputIngressClosed,
+                closeObservedAtUptimeNs, 0, sealed);
+#else
+            (void)sealed;
+#endif
         }
         drawScheduledFrame();
     }
@@ -111,10 +140,20 @@ bool NativeRuntime::armAttempt(std::uint64_t generation, std::int64_t armedAtUpt
         std::string presentationConfiguration = renderer_.configurationDiagnostics();
         presentationConfiguration += "\nmaintenance=";
         presentationConfiguration += renderer_.maintenanceVariant();
-        return stimulusState_.arm(generation, armedAtUptimeNs, renderer_.fifoReady(),
-                                  stimulusState_.blackBaselinePresented(),
-                                  fixtureLifecycleGeneration, usbSessionGeneration,
-                                  presentationConfiguration);
+        const bool armed = stimulusState_.arm(
+            generation, armedAtUptimeNs, renderer_.fifoReady(),
+            stimulusState_.blackBaselinePresented(), fixtureLifecycleGeneration,
+            usbSessionGeneration, presentationConfiguration);
+#if defined(SCREEN_LATENCY_TEST_SMOKE)
+        if (armed && inputReadinessAcknowledgedGenerationForSmoke_.load(
+                         std::memory_order_acquire) == generation) {
+            stimulusState_.recordSoftwareSmokeTrace(
+                generation, SoftwareSmokeTraceStage::InputReadinessAcknowledged,
+                inputReadinessAcknowledgedAtUptimeNsForSmoke_.load(
+                    std::memory_order_relaxed));
+        }
+#endif
+        return armed;
     });
 }
 
@@ -143,13 +182,54 @@ bool NativeRuntime::inputReadinessAcknowledged(std::uint64_t generation) const {
 }
 
 bool NativeRuntime::requestInputDrain(std::uint64_t generation) {
-    if (app_ == nullptr || app_->looper == nullptr || app_->destroyRequested != 0) return false;
+#if defined(SCREEN_LATENCY_TEST_SMOKE)
+    const std::int64_t requestedAtUptimeNs = uptimeNanos();
+    const auto recordRequest = [this, generation, requestedAtUptimeNs](bool accepted) {
+        stimulusState_.recordSoftwareSmokeTrace(
+            generation, SoftwareSmokeTraceStage::InputDrainRequested,
+            requestedAtUptimeNs, 0, accepted);
+    };
+#endif
+    if (app_ == nullptr || app_->looper == nullptr || app_->destroyRequested != 0) {
+#if defined(SCREEN_LATENCY_TEST_SMOKE)
+        recordRequest(false);
+#endif
+        return false;
+    }
     const AttemptSnapshot snapshot = stimulusState_.snapshot();
     if (generation == 0 || generation != snapshot.generation ||
-        !snapshot.readyForInputDrain || !snapshot.ingressOpen) return false;
+        !snapshot.readyForInputDrain || !snapshot.ingressOpen) {
+#if defined(SCREEN_LATENCY_TEST_SMOKE)
+        recordRequest(false);
+#endif
+        return false;
+    }
     inputDrainGeneration_.store(generation, std::memory_order_release);
     ALooper_wake(app_->looper);
+#if defined(SCREEN_LATENCY_TEST_SMOKE)
+    recordRequest(true);
+#endif
     return true;
+}
+
+void NativeRuntime::recordSoftwareSmokeObservation(std::uint64_t generation, int stage,
+                                                   std::int64_t observedAtUptimeNs) {
+#if defined(SCREEN_LATENCY_TEST_SMOKE)
+    if (!softwareSmokeMode_.load(std::memory_order_acquire)) return;
+    if (stage == 1) {
+        stimulusState_.recordSoftwareSmokeTrace(
+            generation, SoftwareSmokeTraceStage::InputDrainReadyObserved,
+            observedAtUptimeNs);
+    } else if (stage == 2) {
+        stimulusState_.recordSoftwareSmokeTrace(
+            generation, SoftwareSmokeTraceStage::BlackFrameFlagObserved,
+            observedAtUptimeNs);
+    }
+#else
+    (void)generation;
+    (void)stage;
+    (void)observedAtUptimeNs;
+#endif
 }
 
 void NativeRuntime::invalidateAttempt() {

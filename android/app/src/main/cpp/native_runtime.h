@@ -28,6 +28,8 @@ class NativeRuntime final : public std::enable_shared_from_this<NativeRuntime> {
     bool requestInputReadiness(std::uint64_t generation);
     bool inputReadinessAcknowledged(std::uint64_t generation) const;
     bool requestInputDrain(std::uint64_t generation);
+    void recordSoftwareSmokeObservation(std::uint64_t generation, int stage,
+                                        std::int64_t observedAtUptimeNs);
     void invalidateAttempt();
     bool invalidateAttemptForGeneration(std::uint64_t generation);
     AttemptSnapshot attemptSnapshot();
@@ -63,6 +65,8 @@ class NativeRuntime final : public std::enable_shared_from_this<NativeRuntime> {
     std::atomic<std::uint64_t> inputDrainGeneration_{0};
     std::atomic<bool> softwareSmokeMode_{false};
 #if defined(SCREEN_LATENCY_TEST_SMOKE)
+    std::atomic<std::uint64_t> inputReadinessAcknowledgedGenerationForSmoke_{0};
+    std::atomic<std::int64_t> inputReadinessAcknowledgedAtUptimeNsForSmoke_{0};
     std::atomic<bool> surfaceRecreationRequestedForTest_{false};
 #endif
     std::atomic<std::uint64_t> nativeInputEventCount_{0};

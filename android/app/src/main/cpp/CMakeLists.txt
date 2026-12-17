@@ -9,6 +9,9 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 
 add_library(stimulus_core STATIC stimulus_state.cpp)
 target_include_directories(stimulus_core PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}")
+if(SCREEN_LATENCY_TEST_SMOKE)
+    target_compile_definitions(stimulus_core PUBLIC SCREEN_LATENCY_TEST_SMOKE=1)
+endif()
 target_compile_options(stimulus_core PRIVATE -Wall -Wextra -Wpedantic)
 
 if(ANDROID)

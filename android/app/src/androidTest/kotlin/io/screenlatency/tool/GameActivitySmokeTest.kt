@@ -364,6 +364,18 @@ class GameActivitySmokeTest {
                     delayedInputSealed)
             }
 
+            var delayedAttemptTrace = "missing"
+            scenario.onActivity { activity ->
+                delayedAttemptTrace = activity.softwareSmokeDiagnosticsForTest()
+                    .lineSequence()
+                    .firstOrNull {
+                        it.startsWith("summary_reconciliation_trace generation=${reconcilingBeforeInput.generation} ")
+                    }
+                    .orEmpty()
+                    .ifBlank { "missing" }
+            }
+            Log.i(SMOKE_TEST_LOG_TAG, "native_reconciliation_trace=$delayedAttemptTrace")
+
             val thirdAttemptPriorState = snapshot(scenario)
             scenario.onActivity { activity ->
                 assertTrue("Third software attempt could not be armed", activity.beginSoftwareSmokeForTest())

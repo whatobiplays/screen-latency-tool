@@ -287,14 +287,28 @@ bool StimulusState::finishUsb(std::uint64_t generation, bool succeeded,
         invalidateLocked(AttemptFailure::InvalidTimestamp);
         return false;
     }
+    const std::int64_t completedAtUptimeNs =
+        completedAtUptimeMs * kNanosecondsPerMillisecond;
+#if defined(SCREEN_LATENCY_TEST_SMOKE)
+    auto& smokeTrace = currentAttemptSummary_.softwareSmokeTrace;
+    if (!smokeTrace.hasUsbCompletion) {
+        smokeTrace.hasUsbCompletion = true;
+        smokeTrace.usbCompletedAtUptimeNs = completedAtUptimeNs;
+        smokeTrace.usbCompletionSucceeded = succeeded;
+    }
+#endif
     if (!succeeded) {
         invalidateLocked(AttemptFailure::UsbFailed);
         return false;
     }
     usbSucceeded_ = true;
-    const std::int64_t completedAtUptimeNs =
-        completedAtUptimeMs * kNanosecondsPerMillisecond;
     reconciliationDeadlineUptimeNs_ = completedAtUptimeNs + kReconciliationWindowNs;
+#if defined(SCREEN_LATENCY_TEST_SMOKE)
+    if (!smokeTrace.hasReconciliationDeadline) {
+        smokeTrace.hasReconciliationDeadline = true;
+        smokeTrace.reconciliationDeadlineUptimeNs = reconciliationDeadlineUptimeNs_;
+    }
+#endif
     if (acknowledgedSequence_ != 0) phase_ = AttemptPhase::Reconciling;
     currentAttemptSummary_.phase = phase_;
     trySealLocked(completedAtUptimeNs);
@@ -408,6 +422,19 @@ void StimulusState::noteFrameResult(const FrameSample& sample,
     std::lock_guard<std::mutex> guard(mutex_);
     const bool currentAttemptSample = sample.attemptGeneration != 0 &&
                                       sample.attemptGeneration == generation_;
+#if defined(SCREEN_LATENCY_TEST_SMOKE)
+    if (currentAttemptSample && sample.color == StimulusColor::Black &&
+        whiteFrameNumber_ != 0 && sample.frameNumber > whiteFrameNumber_) {
+        auto& smokeTrace = currentAttemptSummary_.softwareSmokeTrace;
+        if (!smokeTrace.hasBlackFrameResult) {
+            smokeTrace.hasBlackFrameResult = true;
+            smokeTrace.blackFrameResultObservedAtUptimeNs = resultObservedAtUptimeNs;
+            smokeTrace.blackFrameResultSubmitted = submitted;
+            smokeTrace.blackFrameResultSuccessful =
+                submitted && presentation == PresentOutcome::Success;
+        }
+    }
+#endif
     if (!submitted || presentation != PresentOutcome::Success) {
         if (currentAttemptSample) {
             appendFrameDiagnosticLocked(sample, submissionCallUptimeNs, submitted,
@@ -458,6 +485,9 @@ void StimulusState::noteFrameResult(const FrameSample& sample,
     } else if (sample.color == StimulusColor::Black && whitePresented_ &&
                sample.frameNumber > whiteFrameNumber_) {
         blackPresentedAfterWhite_ = true;
+#if defined(SCREEN_LATENCY_TEST_SMOKE)
+        currentAttemptSummary_.softwareSmokeTrace.blackTransitionAccepted = true;
+#endif
     }
     trySealLocked(currentUptimeNs);
 }
@@ -553,6 +583,69 @@ std::string StimulusState::criticalSummary() const {
     appendSummaryLocked(output, currentAttemptSummary_);
     return output.str();
 }
+
+#if defined(SCREEN_LATENCY_TEST_SMOKE)
+void StimulusState::recordSoftwareSmokeTrace(std::uint64_t generation,
+                                             SoftwareSmokeTraceStage stage,
+                                             std::int64_t observedAtUptimeNs,
+                                             std::uint64_t value,
+                                             bool accepted) {
+    std::lock_guard<std::mutex> guard(mutex_);
+    if (generation == 0 || generation != generation_ ||
+        generation != currentAttemptSummary_.generation || observedAtUptimeNs < 0) {
+        return;
+    }
+
+    SoftwareSmokeTraceEvidence& trace = currentAttemptSummary_.softwareSmokeTrace;
+    switch (stage) {
+        case SoftwareSmokeTraceStage::InputReadinessAcknowledged:
+            if (!trace.hasReadinessAcknowledgement) {
+                trace.hasReadinessAcknowledgement = true;
+                trace.readinessAcknowledgementUptimeNs = observedAtUptimeNs;
+            }
+            break;
+        case SoftwareSmokeTraceStage::InputDrainReadyObserved:
+            if (!trace.hasInputDrainReadyObservation) {
+                trace.hasInputDrainReadyObservation = true;
+                trace.inputDrainReadyObservedAtUptimeNs = observedAtUptimeNs;
+            }
+            break;
+        case SoftwareSmokeTraceStage::InputDrainRequested:
+            if (!trace.hasInputDrainRequest) {
+                trace.hasInputDrainRequest = true;
+                trace.inputDrainRequestedAtUptimeNs = observedAtUptimeNs;
+                trace.inputDrainRequestAccepted = accepted;
+            }
+            break;
+        case SoftwareSmokeTraceStage::InputDrainGenerationConsumed:
+            if (!trace.hasDrainGenerationConsumption) {
+                trace.hasDrainGenerationConsumption = true;
+                trace.drainGenerationConsumedAtUptimeNs = observedAtUptimeNs;
+            }
+            break;
+        case SoftwareSmokeTraceStage::InputEventsDrained:
+            if (!trace.hasDrainedInputEvents) {
+                trace.hasDrainedInputEvents = true;
+                trace.inputDrainCompletedAtUptimeNs = observedAtUptimeNs;
+                trace.drainedGamepadEventCount = value;
+            }
+            break;
+        case SoftwareSmokeTraceStage::InputIngressClosed:
+            if (!trace.hasInputIngressClose) {
+                trace.hasInputIngressClose = true;
+                trace.inputIngressClosedAtUptimeNs = observedAtUptimeNs;
+                trace.inputIngressCloseSealed = accepted;
+            }
+            break;
+        case SoftwareSmokeTraceStage::BlackFrameFlagObserved:
+            if (!trace.hasBlackFrameFlagObservation) {
+                trace.hasBlackFrameFlagObservation = true;
+                trace.blackFrameFlagObservedAtUptimeNs = observedAtUptimeNs;
+            }
+            break;
+    }
+}
+#endif
 
 bool StimulusState::blackBaselinePresented() const {
     std::lock_guard<std::mutex> guard(mutex_);
@@ -814,6 +907,66 @@ void StimulusState::appendSummaryLocked(std::ostringstream& output,
                << " sample_uptime_ns=" << frame.sampledAtUptimeNs
                << " submit_call_uptime_ns=" << frame.submissionCallUptimeNs << '\n';
     }
+#if defined(SCREEN_LATENCY_TEST_SMOKE)
+    const SoftwareSmokeTraceEvidence& trace = summary.softwareSmokeTrace;
+    if (trace.hasReadinessAcknowledgement || trace.hasInputDrainReadyObservation ||
+        trace.hasInputDrainRequest || trace.hasDrainGenerationConsumption ||
+        trace.hasDrainedInputEvents || trace.hasInputIngressClose ||
+        trace.hasUsbCompletion || trace.hasBlackFrameResult ||
+        trace.hasBlackFrameFlagObservation) {
+        const auto appendTimestamp = [&output](bool present, std::int64_t value) {
+            if (present) output << value;
+            else output << "none";
+        };
+        const auto appendBoolean = [&output](bool present, bool value) {
+            if (present) output << (value ? "true" : "false");
+            else output << "none";
+        };
+        output << "summary_reconciliation_trace generation=" << summary.generation
+               << " readiness_ack_uptime_ns=";
+        appendTimestamp(trace.hasReadinessAcknowledgement,
+                        trace.readinessAcknowledgementUptimeNs);
+        output << " input_drain_ready_observed_uptime_ns=";
+        appendTimestamp(trace.hasInputDrainReadyObservation,
+                        trace.inputDrainReadyObservedAtUptimeNs);
+        output << " usb_completion_uptime_ns=";
+        appendTimestamp(trace.hasUsbCompletion, trace.usbCompletedAtUptimeNs);
+        output << " usb_succeeded=";
+        appendBoolean(trace.hasUsbCompletion, trace.usbCompletionSucceeded);
+        output << " reconciliation_deadline_uptime_ns=";
+        appendTimestamp(trace.hasReconciliationDeadline,
+                        trace.reconciliationDeadlineUptimeNs);
+        output << " input_drain_request_uptime_ns=";
+        appendTimestamp(trace.hasInputDrainRequest, trace.inputDrainRequestedAtUptimeNs);
+        output << " input_drain_request_accepted=";
+        appendBoolean(trace.hasInputDrainRequest, trace.inputDrainRequestAccepted);
+        output << " drain_generation_consumed_uptime_ns=";
+        appendTimestamp(trace.hasDrainGenerationConsumption,
+                        trace.drainGenerationConsumedAtUptimeNs);
+        output << " drained_gamepad_events=";
+        if (trace.hasDrainedInputEvents) output << trace.drainedGamepadEventCount;
+        else output << "none";
+        output << " input_drain_completed_uptime_ns=";
+        appendTimestamp(trace.hasDrainedInputEvents, trace.inputDrainCompletedAtUptimeNs);
+        output << " ingress_close_uptime_ns=";
+        appendTimestamp(trace.hasInputIngressClose, trace.inputIngressClosedAtUptimeNs);
+        output << " ingress_close_sealed=";
+        appendBoolean(trace.hasInputIngressClose, trace.inputIngressCloseSealed);
+        output << " black_frame_result_observed_uptime_ns=";
+        appendTimestamp(trace.hasBlackFrameResult,
+                        trace.blackFrameResultObservedAtUptimeNs);
+        output << " black_frame_submitted=";
+        appendBoolean(trace.hasBlackFrameResult, trace.blackFrameResultSubmitted);
+        output << " black_frame_present_success=";
+        appendBoolean(trace.hasBlackFrameResult, trace.blackFrameResultSuccessful);
+        output << " black_transition_accepted=";
+        appendBoolean(trace.hasBlackFrameResult, trace.blackTransitionAccepted);
+        output << " black_flag_observed_uptime_ns=";
+        appendTimestamp(trace.hasBlackFrameFlagObservation,
+                        trace.blackFrameFlagObservedAtUptimeNs);
+        output << '\n';
+    }
+#endif
     output << "summary_presentation_configuration_begin\n"
            << summary.presentationConfiguration
            << (summary.presentationConfiguration.empty() ||

@@ -110,6 +110,18 @@ struct AttemptSnapshot {
     std::uint64_t droppedDiagnosticEvents;
 };
 
+#if defined(SCREEN_LATENCY_TEST_SMOKE)
+enum class SoftwareSmokeTraceStage : int {
+    InputReadinessAcknowledged = 1,
+    InputDrainReadyObserved = 2,
+    InputDrainRequested = 3,
+    InputDrainGenerationConsumed = 4,
+    InputEventsDrained = 5,
+    InputIngressClosed = 6,
+    BlackFrameFlagObserved = 7,
+};
+#endif
+
 // GameActivity supplies eventTime in CLOCK_MONOTONIC nanoseconds. Keep that
 // timestamp in its native unit for evidence; validate it against the same clock.
 bool gameActivityEventTimeToUptimeNanos(std::int64_t eventTimeNs,
@@ -178,6 +190,13 @@ explicit StimulusState(UptimeClock authoritativeClock = {});
     std::size_t diagnosticEventCount() const;
     std::string diagnostics() const;
     std::string criticalSummary() const;
+#if defined(SCREEN_LATENCY_TEST_SMOKE)
+    void recordSoftwareSmokeTrace(std::uint64_t generation,
+                                  SoftwareSmokeTraceStage stage,
+                                  std::int64_t observedAtUptimeNs,
+                                  std::uint64_t value = 0,
+                                  bool accepted = false);
+#endif
     bool blackBaselinePresented() const;
 
   private:
@@ -203,6 +222,39 @@ explicit StimulusState(UptimeClock authoritativeClock = {});
         bool submitted;
         PresentOutcome presentation;
     };
+
+#if defined(SCREEN_LATENCY_TEST_SMOKE)
+    // Keeps the first timestamp for each smoke reconciliation stage in the bounded attempt summary.
+    struct SoftwareSmokeTraceEvidence {
+        bool hasReadinessAcknowledgement = false;
+        std::int64_t readinessAcknowledgementUptimeNs = 0;
+        bool hasInputDrainReadyObservation = false;
+        std::int64_t inputDrainReadyObservedAtUptimeNs = 0;
+        bool hasInputDrainRequest = false;
+        std::int64_t inputDrainRequestedAtUptimeNs = 0;
+        bool inputDrainRequestAccepted = false;
+        bool hasDrainGenerationConsumption = false;
+        std::int64_t drainGenerationConsumedAtUptimeNs = 0;
+        bool hasDrainedInputEvents = false;
+        std::int64_t inputDrainCompletedAtUptimeNs = 0;
+        std::uint64_t drainedGamepadEventCount = 0;
+        bool hasInputIngressClose = false;
+        std::int64_t inputIngressClosedAtUptimeNs = 0;
+        bool inputIngressCloseSealed = false;
+        bool hasUsbCompletion = false;
+        std::int64_t usbCompletedAtUptimeNs = 0;
+        bool usbCompletionSucceeded = false;
+        bool hasReconciliationDeadline = false;
+        std::int64_t reconciliationDeadlineUptimeNs = 0;
+        bool hasBlackFrameResult = false;
+        std::int64_t blackFrameResultObservedAtUptimeNs = 0;
+        bool blackFrameResultSubmitted = false;
+        bool blackFrameResultSuccessful = false;
+        bool blackTransitionAccepted = false;
+        bool hasBlackFrameFlagObservation = false;
+        std::int64_t blackFrameFlagObservedAtUptimeNs = 0;
+    };
+#endif
 
     struct AttemptSummary {
         struct LifecycleInvalidationEvidence {
@@ -237,6 +289,9 @@ explicit StimulusState(UptimeClock authoritativeClock = {});
         // Later lifecycle callbacks must not replace the cause that invalidated this attempt.
         LifecycleInvalidationEvidence firstLifecycleInvalidation{};
         std::string presentationConfiguration;
+#if defined(SCREEN_LATENCY_TEST_SMOKE)
+        SoftwareSmokeTraceEvidence softwareSmokeTrace{};
+#endif
     };
 
     bool isAttemptOpenLocked() const;

@@ -1292,6 +1292,103 @@ void testStaleDrainCannotAcknowledgeNewLifecycleGeneration() {
     assert(state.arm(2, uptimeNs(kArmMs + 3), true, true));
 }
 
+#if defined(SCREEN_LATENCY_TEST_SMOKE)
+void testSoftwareSmokeReconciliationTraceIsBoundedAndGenerationScoped() {
+    StimulusState state;
+    arm(state);
+    state.recordSoftwareSmokeTrace(
+        1, SoftwareSmokeTraceStage::InputReadinessAcknowledged, uptimeNs(kArmMs - 1));
+    state.acceptInput(key(0, kArmMs + 1), uptimeNs(kArmMs + 1));
+    assert(state.acknowledge(1, 1, uptimeNs(kArmMs + 2)));
+    assert(state.finishUsb(1, true, kArmMs + 3));
+
+    const FrameSample white = state.sampleForFrame(uptimeNs(kArmMs + 4));
+    assert(white.color == StimulusColor::White);
+    state.noteFrameResult(white, uptimeNs(kArmMs + 5), true,
+                          PresentOutcome::Success, uptimeNs(kArmMs + 5));
+    state.acceptInput(key(1, kArmMs + 6), uptimeNs(kArmMs + 6));
+    const FrameSample black = state.sampleForFrame(uptimeNs(kArmMs + 7));
+    assert(black.color == StimulusColor::Black);
+    state.noteFrameResult(black, uptimeNs(kArmMs + 8), true,
+                          PresentOutcome::Success, uptimeNs(kArmMs + 8));
+
+    state.recordSoftwareSmokeTrace(
+        1, SoftwareSmokeTraceStage::InputDrainReadyObserved, uptimeNs(kArmMs + 9));
+    state.recordSoftwareSmokeTrace(
+        1, SoftwareSmokeTraceStage::InputDrainReadyObserved, uptimeNs(kArmMs + 10));
+    state.recordSoftwareSmokeTrace(
+        1, SoftwareSmokeTraceStage::BlackFrameFlagObserved, uptimeNs(kArmMs + 9));
+    state.recordSoftwareSmokeTrace(
+        2, SoftwareSmokeTraceStage::InputDrainRequested, uptimeNs(kArmMs + 99), 0, true);
+    state.recordSoftwareSmokeTrace(
+        1, SoftwareSmokeTraceStage::InputDrainRequested, uptimeNs(kArmMs + 10), 0, true);
+    state.recordSoftwareSmokeTrace(
+        1, SoftwareSmokeTraceStage::InputDrainGenerationConsumed, uptimeNs(kArmMs + 11));
+    state.recordSoftwareSmokeTrace(
+        1, SoftwareSmokeTraceStage::InputEventsDrained, uptimeNs(kArmMs + 12), 0);
+    assert(state.closeInputIngressAfterDrain(1, uptimeNs(kArmMs + 13)));
+    state.recordSoftwareSmokeTrace(
+        1, SoftwareSmokeTraceStage::InputIngressClosed, uptimeNs(kArmMs + 13), 0, true);
+
+    const std::string summary = state.criticalSummary();
+    assert(summary.find("summary_reconciliation_trace generation=1") != std::string::npos);
+    assert(summary.find("readiness_ack_uptime_ns=999000000") != std::string::npos);
+    assert(summary.find("input_drain_ready_observed_uptime_ns=1009000000") != std::string::npos);
+    assert(summary.find("usb_completion_uptime_ns=1003000000") != std::string::npos);
+    assert(summary.find("usb_succeeded=true") != std::string::npos);
+    assert(summary.find("reconciliation_deadline_uptime_ns=1503000000") != std::string::npos);
+    assert(summary.find("input_drain_request_uptime_ns=1010000000") != std::string::npos);
+    assert(summary.find("input_drain_request_accepted=true") != std::string::npos);
+    assert(summary.find("drain_generation_consumed_uptime_ns=1011000000") != std::string::npos);
+    assert(summary.find("drained_gamepad_events=0") != std::string::npos);
+    assert(summary.find("input_drain_completed_uptime_ns=1012000000") != std::string::npos);
+    assert(summary.find("ingress_close_uptime_ns=1013000000") != std::string::npos);
+    assert(summary.find("ingress_close_sealed=true") != std::string::npos);
+    assert(summary.find("black_frame_result_observed_uptime_ns=1008000000") != std::string::npos);
+    assert(summary.find("black_frame_submitted=true") != std::string::npos);
+    assert(summary.find("black_frame_present_success=true") != std::string::npos);
+    assert(summary.find("black_transition_accepted=true") != std::string::npos);
+    assert(summary.find("black_flag_observed_uptime_ns=1009000000") != std::string::npos);
+    assert(summary.find("input_drain_ready_observed_uptime_ns=1010000000") ==
+           std::string::npos);
+    assert(summary.find("input_drain_request_uptime_ns=1099000000") ==
+           std::string::npos);
+}
+
+void testSmokeTraceRetainsLateBlackResultWithoutAcceptingIt() {
+    StimulusState state;
+    arm(state);
+    state.acceptInput(key(0, kArmMs + 1), uptimeNs(kArmMs + 1));
+    assert(state.acknowledge(1, 1, uptimeNs(kArmMs + 2)));
+    assert(state.finishUsb(1, true, kArmMs + 3));
+
+    const FrameSample white = state.sampleForFrame(uptimeNs(kArmMs + 4));
+    state.noteFrameResult(white, uptimeNs(kArmMs + 5), true,
+                          PresentOutcome::Success, uptimeNs(kArmMs + 5));
+    state.acceptInput(key(1, kArmMs + 6), uptimeNs(kArmMs + 6));
+
+    const std::int64_t deadlineUptimeNs = uptimeNs(kArmMs + 3 + StimulusState::kReconciliationWindowMs);
+    const FrameSample black = state.sampleForFrame(deadlineUptimeNs - 1'000'000);
+    assert(black.color == StimulusColor::Black);
+    state.noteFrameResult(black, deadlineUptimeNs - 500'000, true,
+                          PresentOutcome::Success, deadlineUptimeNs);
+    assert(state.snapshot().phase == AttemptPhase::Invalid);
+    assert(state.snapshot().failure == AttemptFailure::MissingBlackPresentation);
+    assert(!state.closeInputIngressAfterDrain(1, deadlineUptimeNs + 1));
+    state.recordSoftwareSmokeTrace(
+        1, SoftwareSmokeTraceStage::InputIngressClosed,
+        deadlineUptimeNs + 1, 0, false);
+
+    const std::string summary = state.criticalSummary();
+    assert(summary.find("black_frame_result_observed_uptime_ns=" +
+                        std::to_string(deadlineUptimeNs)) != std::string::npos);
+    assert(summary.find("black_frame_submitted=true") != std::string::npos);
+    assert(summary.find("black_frame_present_success=true") != std::string::npos);
+    assert(summary.find("black_transition_accepted=false") != std::string::npos);
+    assert(summary.find("ingress_close_sealed=false") != std::string::npos);
+}
+#endif
+
 void testPreArmInputEarlierWithinSameMillisecondIsRejected() {
     StimulusState state;
     presentBaseline(state);
@@ -1351,4 +1448,8 @@ testPresentResultObservedAtDeadlineCannotCompleteReconciliation();
     testLifecycleChangeRevokesPendingReadinessUntilFreshBlackBaseline();
     testLifecycleChangeRevokesAcknowledgedReadinessUntilFreshBlackBaseline();
     testStaleDrainCannotAcknowledgeNewLifecycleGeneration();
+#if defined(SCREEN_LATENCY_TEST_SMOKE)
+    testSoftwareSmokeReconciliationTraceIsBoundedAndGenerationScoped();
+    testSmokeTraceRetainsLateBlackResultWithoutAcceptingIt();
+#endif
 }
