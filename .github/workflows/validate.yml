@@ -79,7 +79,7 @@ jobs:
             emulator
             system-images;android-36;google_apis;x86_64
       - name: Run Android and JVM tests and build the app
-        run: ./android/gradlew -p android test assembleDebug assembleRelease --info --stacktrace
+        run: ./android/gradlew -p android test assembleDebug assembleRelease --info --stacktrace --offline
       - name: Enable KVM group permissions
         run: |
           echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
@@ -165,7 +165,7 @@ jobs:
         id: run-smoke
         env:
           ANDROID_SERIAL: ${{ steps.boot-emulator.outputs.serial }}
-        run: ./android/gradlew -p android connectedSoftwareSmokeAndroidTest --info --stacktrace
+        run: ./android/gradlew -p android connectedSoftwareSmokeAndroidTest --info --stacktrace --offline
       - name: Capture API 36 smoke diagnostics
         id: capture-diagnostics
         if: always()
