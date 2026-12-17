@@ -38,6 +38,10 @@ jobs:
     name: Android / native, JVM, and API 36 smoke checks
     runs-on: ubuntu-24.04
     timeout-minutes: 45
+    env:
+      GRADLE_CACHE_READ_ONLY: >-
+        ${{ github.actor == 'dependabot[bot]' || !((github.event_name == 'push' && github.ref == 'refs/heads/main') ||
+        (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository)) }}
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
       - name: Run deterministic native state tests
@@ -49,14 +53,19 @@ jobs:
         with:
           distribution: temurin
           java-version: '21'
-          cache: gradle
-          cache-dependency-path: |
-            android/settings.gradle.kts
-            android/build.gradle.kts
-            android/app/build.gradle.kts
-            android/probe/build.gradle.kts
-            android/gradle.properties
-            android/gradle/wrapper/gradle-wrapper.properties
+          cache-jdk: true
+          cache-read-only: ${{ env.GRADLE_CACHE_READ_ONLY }}
+      - name: Configure Gradle Enhanced Caching
+        uses: gradle/actions/setup-gradle@e8fca55a592a1b6a1217db26eec54c8faaf5aceb # v6.5.0
+        with:
+          cache-provider: enhanced
+          cache-read-only: ${{ env.GRADLE_CACHE_READ_ONLY }}
+          cache-cleanup: on-success
+          validate-wrappers: true
+          gradle-home-cache-excludes: |
+            caches/build-cache-1
+            caches/configuration-cache
+            caches/keyrings
       - uses: android-actions/setup-android@651bceb6f9ca583f16b8d75b62c36ded2ae6fc9c # v4.0.0
         with:
           # setup-android v4 tokenizes this input on spaces.
