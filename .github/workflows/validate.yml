@@ -1,5 +1,7 @@
 name: Prototype source validation
 
+# Temporary Issue #52 qualification seed; no job behavior changes.
+
 on:
   pull_request:
   push:
