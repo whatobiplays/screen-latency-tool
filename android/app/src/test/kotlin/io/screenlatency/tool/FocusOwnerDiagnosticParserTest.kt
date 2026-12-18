@@ -126,7 +126,7 @@ class FocusOwnerDiagnosticParserTest {
         )
 
         assertEquals(
-            "capture_status=observed input_dispatcher.focused_windows=none " +
+            "capture_status=observed input_dispatcher.focused_windows=none; " +
                 "input_dispatcher.focused_applications=none",
             explicitNoFocus,
         )
