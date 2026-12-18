@@ -106,11 +106,12 @@ internal object FocusOwnerDiagnosticParser {
             classifications.isEmpty() -> "no_matching_fields"
             else -> "observed"
         }
-        return buildList {
+        val statusFields = buildList {
             add("capture_status=$captureStatus")
             if (windowManagerTimedOut) add("window_manager_source=timed_out")
-            addAll(classifications)
         }.joinToString(" ")
+        if (classifications.isEmpty()) return statusFields
+        return "$statusFields ${classifications.joinToString("; ")}"
     }
 
     fun captureUnavailable(): String = "capture_status=unavailable"

@@ -117,6 +117,26 @@ class FocusOwnerDiagnosticParserTest {
     }
 
     @Test
+    fun preservesClassificationSeparatorsAlongsideTheWindowManagerTimeoutStatus() {
+        val summary = FocusOwnerDiagnosticParser.summarize(
+            """
+                window_manager
+                mCurrentFocus=Window{u0 $TARGET_PACKAGE/.Main}
+                *** SERVICE 'window' DUMP TIMEOUT (1000ms) EXPIRED ***
+                input_dispatcher
+                FocusedWindows: WindowInfo{name='com.android.systemui/.StatusBar'}
+            """.trimIndent(),
+            TARGET_PACKAGE,
+        )
+
+        assertEquals(
+            "capture_status=observed window_manager_source=timed_out " +
+                "window_manager.current_focus=target; input_dispatcher.focused_windows=system_ui",
+            summary,
+        )
+    }
+
+    @Test
     fun reportsUnavailableWhenCaptureFails() {
         assertEquals("capture_status=unavailable", FocusOwnerDiagnosticParser.captureUnavailable())
     }
