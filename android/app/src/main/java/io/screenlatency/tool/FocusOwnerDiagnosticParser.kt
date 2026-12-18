@@ -9,6 +9,7 @@ package io.screenlatency.tool
  */
 internal object FocusOwnerDiagnosticParser {
     internal const val MAX_OUTPUT_BYTES = 2_048
+    internal const val WINDOW_MANAGER_QUERY = "dumpsys -t 1 window displays"
     private const val MAX_OUTPUT_CHARS = 2_048
     private const val MAX_LINES = 16
     private const val MAX_LINE_CHARS = 240
@@ -28,6 +29,9 @@ internal object FocusOwnerDiagnosticParser {
 
     private val packageComponent = Regex(
         """(?<![A-Za-z0-9_])([A-Za-z][A-Za-z0-9_]*(?:\.[A-Za-z0-9_]+)+)/[A-Za-z0-9_.$]+""",
+    )
+    private val windowManagerTimeoutLine = Regex(
+        """^\*\*\* SERVICE ['"]window['"] DUMP TIMEOUT \(\d+ms\) EXPIRED \*\*\*$""",
     )
 
     private val systemOwnerCategories = mapOf(
@@ -61,9 +65,15 @@ internal object FocusOwnerDiagnosticParser {
         val lineLengthLimitReached = consideredLines.any { it.length > MAX_LINE_CHARS }
         val limitReached = byteLimitReached || characterLimitReached ||
             lineCountLimitReached || lineLengthLimitReached
+        var windowManagerTimedOut = false
 
         consideredLines.forEach { rawLine ->
             val line = rawLine.take(MAX_LINE_CHARS)
+            if (windowManagerTimeoutLine.matches(line.trim())) {
+                windowManagerTimedOut = true
+                pendingField = null
+                return@forEach
+            }
             when (line.trim()) {
                 WINDOW_MANAGER -> {
                     section = WINDOW_MANAGER
@@ -96,8 +106,11 @@ internal object FocusOwnerDiagnosticParser {
             classifications.isEmpty() -> "no_matching_fields"
             else -> "observed"
         }
-        if (classifications.isEmpty()) return "capture_status=$captureStatus"
-        return "capture_status=$captureStatus ${classifications.joinToString("; ")}"
+        return buildList {
+            add("capture_status=$captureStatus")
+            if (windowManagerTimedOut) add("window_manager_source=timed_out")
+            addAll(classifications)
+        }.joinToString(" ")
     }
 
     fun captureUnavailable(): String = "capture_status=unavailable"
@@ -125,6 +138,13 @@ internal object FocusOwnerDiagnosticParser {
     }
 
     private fun classifyOwner(fieldContent: String, targetPackage: String): String {
+        if (fieldContent.lineSequence().any { line ->
+                val label = line.trimStart().substringBefore('=').trim()
+                label in setOf("mCurrentFocus", "mFocusedApp", "mFocusedWindow") &&
+                    line.substringAfter('=', missingDelimiterValue = "").trim() == "null"
+            }) {
+            return "none"
+        }
         val packages = packageComponent.findAll(fieldContent)
             .map { it.groupValues[1] }
             .toSet()

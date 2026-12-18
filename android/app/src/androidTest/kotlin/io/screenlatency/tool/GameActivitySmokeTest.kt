@@ -778,8 +778,9 @@ class GameActivitySmokeTest {
         private const val SMOKE_TEST_LOG_TAG = "GameActivitySmokeTest"
         private const val FOCUS_OWNER_OBSERVATION_COMMAND =
                 "printf 'window_manager\\n'; " +
-                "dumpsys -t 1 window windows 2>/dev/null | " +
-                "grep -E -m 4 'mCurrentFocus|mFocusedApp|mFocusedWindow' | cut -c1-240; " +
+                FocusOwnerDiagnosticParser.WINDOW_MANAGER_QUERY + " 2>/dev/null | " +
+                "grep -E -m 4 'mCurrentFocus|mFocusedApp|mFocusedWindow|" +
+                "SERVICE .window. DUMP TIMEOUT \\([0-9][0-9]*ms\\) EXPIRED' | cut -c1-240; " +
                 "printf 'input_dispatcher\\n'; " +
                 "dumpsys -t 1 input 2>/dev/null | " +
                 "grep -E -i -A 1 -m 4 'focusedwindows|focusedapplications|focusedwindow|focusedapplication' " +

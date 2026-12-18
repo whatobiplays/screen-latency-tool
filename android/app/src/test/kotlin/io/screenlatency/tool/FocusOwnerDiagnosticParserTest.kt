@@ -6,6 +6,14 @@ import org.junit.Test
 
 class FocusOwnerDiagnosticParserTest {
     @Test
+    fun usesTheWindowManagerDisplayDumpThatContainsFocusFields() {
+        assertEquals(
+            "dumpsys -t 1 window displays",
+            FocusOwnerDiagnosticParser.WINDOW_MANAGER_QUERY,
+        )
+    }
+
+    @Test
     fun classifiesTargetAndSystemOwnersWithoutKeepingRawWindowData() {
         val rawOutput = """
             window_manager
@@ -74,7 +82,7 @@ class FocusOwnerDiagnosticParserTest {
     }
 
     @Test
-    fun reportsUnrecognizedAndAmbiguousObservationsAsFixedLabels() {
+    fun reportsNullAndAmbiguousObservationsAsFixedLabels() {
         val noOwner = FocusOwnerDiagnosticParser.summarize(
             "window_manager\nmCurrentFocus=null",
             TARGET_PACKAGE,
@@ -84,8 +92,32 @@ class FocusOwnerDiagnosticParserTest {
             TARGET_PACKAGE,
         )
 
-        assertEquals("capture_status=observed window_manager.current_focus=unrecognized", noOwner)
+        assertEquals("capture_status=observed window_manager.current_focus=none", noOwner)
         assertEquals("capture_status=observed window_manager.current_focus=ambiguous", multipleOwners)
+    }
+
+    @Test
+    fun distinguishesNoMatchingFieldsFromAValidNullFocus() {
+        assertEquals(
+            "capture_status=no_matching_fields",
+            FocusOwnerDiagnosticParser.summarize("window_manager\nunrelated=private-data", TARGET_PACKAGE),
+        )
+    }
+
+    @Test
+    fun classifiesTheWindowManagerTimeoutWithoutRetainingItsRawText() {
+        val summary = FocusOwnerDiagnosticParser.summarize(
+            "window_manager\n*** SERVICE 'window' DUMP TIMEOUT (1000ms) EXPIRED ***",
+            TARGET_PACKAGE,
+        )
+
+        assertEquals("capture_status=no_matching_fields window_manager_source=timed_out", summary)
+        assertFalse(summary.contains("SERVICE 'window'"))
+        assertFalse(summary.contains("1000ms"))
+    }
+
+    @Test
+    fun reportsUnavailableWhenCaptureFails() {
         assertEquals("capture_status=unavailable", FocusOwnerDiagnosticParser.captureUnavailable())
     }
 
