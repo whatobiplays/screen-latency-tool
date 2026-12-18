@@ -21,6 +21,7 @@ class PrepareSmokeImmersiveConfirmationTest(unittest.TestCase):
         current_users=("0", "0"),
         initial_setting="null",
         setting_after_write="confirmed",
+        unset_setting_after_reboot=False,
         device_inventory=("emulator-5554\tdevice",),
         avd_name="screen-latency-api36-arm64",
         boot_state_failures=0,
@@ -153,7 +154,8 @@ class PrepareSmokeImmersiveConfirmationTest(unittest.TestCase):
                         else:
                             raise SystemExit("unexpected shell command: " + repr(shell))
                     elif command == ["reboot"]:
-                        pass
+                        if os.environ["FAKE_UNSET_SETTING_AFTER_REBOOT"] == "true":
+                            state.setdefault("settings_by_user", {}).clear()
                     else:
                         raise SystemExit("unexpected adb command: " + repr(command))
                 else:
@@ -196,6 +198,7 @@ class PrepareSmokeImmersiveConfirmationTest(unittest.TestCase):
                 "FAKE_CURRENT_USERS": ",".join(current_users),
                 "FAKE_SETTING_AFTER_WRITE": setting_after_write,
                 "FAKE_INITIAL_SETTING": initial_setting,
+                "FAKE_UNSET_SETTING_AFTER_REBOOT": str(unset_setting_after_reboot).lower(),
                 "FAKE_DEVICE_INVENTORY": "|".join(device_inventory),
                 "FAKE_AVD_NAME": avd_name,
                 "FAKE_BOOT_STATE_FAILURES": str(boot_state_failures),
@@ -333,6 +336,44 @@ class PrepareSmokeImmersiveConfirmationTest(unittest.TestCase):
             sum("put" in command and "immersive_mode_confirmations" in command for command in commands),
             1,
         )
+
+    def test_unset_current_user_stops_before_settings_write_or_reboot(self):
+        result, transcript, commands = self.run_setup(
+            ["11111111-1111-4111-8111-111111111111", "22222222-2222-4222-8222-222222222222"],
+            current_users=("",),
+        )
+
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("current_user_before_reboot_current_user_id=invalid", transcript)
+        self.assertIn("setup_failure_reason=current_user_invalid", transcript)
+        self.assertNotIn("current_user_after_reboot_current_user_id=", transcript)
+        targeted_commands = [command for command in commands if command[:1] == ["-s"]]
+        self.assertTrue(targeted_commands)
+        self.assertTrue(all(command[:2] == ["-s", "emulator-5554"] for command in targeted_commands))
+        self.assertEqual(
+            sum(command[-2:] == ["am", "get-current-user"] for command in targeted_commands),
+            1,
+        )
+        self.assertFalse(any("settings" in command for command in commands))
+        self.assertFalse(any(command[-1:] == ["reboot"] for command in commands))
+
+    def test_setting_unset_after_reboot_fails_closed(self):
+        result, transcript, commands = self.run_setup(
+            ["11111111-1111-4111-8111-111111111111", "22222222-2222-4222-8222-222222222222"],
+            initial_setting="null",
+            setting_after_write="confirmed",
+            unset_setting_after_reboot=True,
+        )
+
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("setting_write_command_status=0", transcript)
+        self.assertIn("setting_after_write_value_class=confirmed", transcript)
+        self.assertIn("setting_before_reboot_value_class=confirmed", transcript)
+        self.assertIn("boot_id_after=22222222-2222-4222-8222-222222222222", transcript)
+        self.assertIn("setting_after_reboot_value_class=unset", transcript)
+        self.assertIn("setup_failure_reason=setting_after_reboot_unconfirmed", transcript)
+        self.assertIn("setup_exit_status=1", transcript)
+        self.assertEqual(sum(command[-1:] == ["reboot"] for command in commands), 1)
 
     def test_stable_nonzero_current_user_targets_its_own_confirmation_setting(self):
         result, transcript, commands = self.run_setup(

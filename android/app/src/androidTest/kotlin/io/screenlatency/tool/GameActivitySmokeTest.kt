@@ -88,7 +88,7 @@ class GameActivitySmokeTest {
             })
             val windowFocused = waitForWindowFocus(scenario)
             if (!windowFocused) {
-                runCatching { logWindowFocusOwnerObservation(automation) }
+                runCatching { logWindowFocusOwnerObservation(automation, context.packageName) }
             }
             assertTrue("GameActivity window did not receive input focus", windowFocused)
             scenario.onActivity { activity ->
@@ -579,17 +579,20 @@ class GameActivitySmokeTest {
      * Records only WindowManager and InputDispatcher focus fields after the existing focus check fails.
      * Shell timeouts, field filters, and a byte cap bound this failure-only observation.
      */
-    private fun logWindowFocusOwnerObservation(automation: android.app.UiAutomation) {
+    private fun logWindowFocusOwnerObservation(
+        automation: android.app.UiAutomation,
+        targetPackage: String,
+    ) {
         val startedAtElapsedRealtimeNs = SystemClock.elapsedRealtimeNanos()
-        val output = runCatching { boundedFocusOwnerOutput(automation) }
-            .getOrElse { "capture_unavailable" }
+        val fields = runCatching {
+            val capture = boundedFocusOwnerOutput(automation)
+            FocusOwnerDiagnosticParser.summarize(
+                capture.output,
+                targetPackage,
+                capture.byteLimitReached,
+            )
+        }.getOrElse { FocusOwnerDiagnosticParser.captureUnavailable() }
         val finishedAtElapsedRealtimeNs = SystemClock.elapsedRealtimeNanos()
-        val fields = output.lineSequence()
-            .map { it.trim() }
-            .filter { it.isNotEmpty() }
-            .take(MAX_FOCUS_OWNER_LINES)
-            .joinToString("|") { line -> line.take(MAX_FOCUS_OWNER_LINE_CHARS) }
-            .ifEmpty { "no_matching_focus_fields" }
         Log.w(
             SMOKE_TEST_LOG_TAG,
             "window_focus_owner_observation start_elapsed_realtime_ns=$startedAtElapsedRealtimeNs " +
@@ -597,20 +600,31 @@ class GameActivitySmokeTest {
         )
     }
 
-    private fun boundedFocusOwnerOutput(automation: android.app.UiAutomation): String {
+    private data class BoundedFocusOwnerOutput(
+        val output: String,
+        val byteLimitReached: Boolean,
+    )
+
+    private fun boundedFocusOwnerOutput(automation: android.app.UiAutomation): BoundedFocusOwnerOutput {
         val input = ParcelFileDescriptor.AutoCloseInputStream(
             automation.executeShellCommand(FOCUS_OWNER_OBSERVATION_COMMAND),
         )
         return input.use { stream ->
             val output = ByteArrayOutputStream()
             val buffer = ByteArray(256)
-            while (output.size() < MAX_FOCUS_OWNER_OUTPUT_BYTES) {
-                val bytesToRead = minOf(buffer.size, MAX_FOCUS_OWNER_OUTPUT_BYTES - output.size())
+            while (output.size() < FocusOwnerDiagnosticParser.MAX_OUTPUT_BYTES) {
+                val bytesToRead = minOf(
+                    buffer.size,
+                    FocusOwnerDiagnosticParser.MAX_OUTPUT_BYTES - output.size(),
+                )
                 val bytesRead = stream.read(buffer, 0, bytesToRead)
                 if (bytesRead <= 0) break
                 output.write(buffer, 0, bytesRead)
             }
-            output.toString(Charsets.UTF_8.name()).trim()
+            BoundedFocusOwnerOutput(
+                output = output.toString(Charsets.UTF_8.name()).trim(),
+                byteLimitReached = output.size() == FocusOwnerDiagnosticParser.MAX_OUTPUT_BYTES,
+            )
         }
     }
 
@@ -770,9 +784,6 @@ class GameActivitySmokeTest {
                 "dumpsys -t 1 input 2>/dev/null | " +
                 "grep -E -i -A 1 -m 4 'focusedwindows|focusedapplications|focusedwindow|focusedapplication' " +
                 "| cut -c1-240"
-        private const val MAX_FOCUS_OWNER_OUTPUT_BYTES = 2048
-        private const val MAX_FOCUS_OWNER_LINES = 16
-        private const val MAX_FOCUS_OWNER_LINE_CHARS = 240
         private const val IMMERSIVE_MODE_CONFIRMATION_SETTING = "immersive_mode_confirmations"
         private const val IMMERSIVE_MODE_CONFIRMATION_CONFIRMED = "confirmed"
         private const val LOCAL_API_36_ARM64_AVD = "screen-latency-api36-arm64"
