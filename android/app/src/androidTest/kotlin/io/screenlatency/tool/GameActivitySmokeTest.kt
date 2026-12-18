@@ -12,6 +12,7 @@ import androidx.test.core.app.ActivityScenario
 import androidx.test.core.app.ApplicationProvider
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
+import androidx.test.runner.lifecycle.ActivityLifecycleMonitorRegistry
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -80,13 +81,42 @@ class GameActivitySmokeTest {
             immersiveModeConfirmationSetting(context),
         )
         val intent = Intent(context, MainActivity::class.java)
+        var readinessStage = LIFECYCLE_STAGE_UNAVAILABLE
+        var focusNonResumedStageSampled = false
+        var unavailableStageSampled = false
+        var finalFocusStage = LIFECYCLE_STAGE_UNAVAILABLE
+        var finalFocusValue = false
         val scenario = ActivityScenario.launch<MainActivity>(intent)
         try {
-            assertTrue("Vulkan FIFO rendering did not become ready", waitUntil(scenario) { snapshot ->
+            val vulkanReady = waitUntil(
+                scenario,
+                onActivitySample = { activity ->
+                    readinessStage = activityLifecycleStage(activity)
+                    if (readinessStage == LIFECYCLE_STAGE_UNAVAILABLE) unavailableStageSampled = true
+                },
+            ) { snapshot ->
                 snapshot.available && snapshot.fifoReady && snapshot.successfulVulkanFrameCount > 0L
-            })
-            val windowFocused = waitForWindowFocus(scenario)
+            }
+            assertTrue("Vulkan FIFO rendering did not become ready", vulkanReady)
+            val windowFocused = waitForWindowFocus(scenario) { focused, stage ->
+                finalFocusValue = focused
+                finalFocusStage = stage
+                when (stage) {
+                    LIFECYCLE_STAGE_UNAVAILABLE -> unavailableStageSampled = true
+                    "RESUMED" -> Unit
+                    else -> focusNonResumedStageSampled = true
+                }
+            }
             if (!windowFocused) {
+                runCatching {
+                    Log.e(
+                        SMOKE_TEST_LOG_TAG,
+                        "focus_lifecycle readiness_stage=$readinessStage " +
+                            "focus_non_resumed_sampled=$focusNonResumedStageSampled " +
+                            "unavailable_sampled=$unavailableStageSampled " +
+                            "final_stage=$finalFocusStage final_focus=$finalFocusValue",
+                    )
+                }
                 runCatching { logWindowFocusOwnerObservation(automation, context.packageName) }
             }
             assertTrue("GameActivity window did not receive input focus", windowFocused)
@@ -612,11 +642,12 @@ class GameActivitySmokeTest {
 
     private fun waitUntil(
         scenario: ActivityScenario<MainActivity>,
+        onActivitySample: ((MainActivity) -> Unit)? = null,
         condition: (NativeAttemptSnapshot) -> Boolean,
     ): Boolean {
         val deadline = SystemClock.uptimeMillis() + WAIT_TIMEOUT_MS
         while (SystemClock.uptimeMillis() < deadline) {
-            val current = snapshot(scenario)
+            val current = snapshot(scenario, onActivitySample)
             if (condition(current)) return true
             if (current.available && current.phase == PHASE_INVALID) {
                 throw AssertionError(
@@ -678,17 +709,29 @@ class GameActivitySmokeTest {
         return false
     }
 
-    private fun waitForWindowFocus(scenario: ActivityScenario<MainActivity>): Boolean {
+    private fun waitForWindowFocus(
+        scenario: ActivityScenario<MainActivity>,
+        onSample: ((focused: Boolean, lifecycleStage: String) -> Unit)? = null,
+    ): Boolean {
         val deadline = SystemClock.uptimeMillis() + WAIT_TIMEOUT_MS
         while (SystemClock.uptimeMillis() < deadline) {
             var focused = false
+            var stage = LIFECYCLE_STAGE_UNAVAILABLE
             scenario.onActivity { activity ->
                 focused = activity.softwareSmokeWindowFocusedForTest()
+                if (onSample != null) stage = activityLifecycleStage(activity)
             }
+            onSample?.invoke(focused, stage)
             if (focused) return true
             Thread.sleep(POLL_INTERVAL_MS)
         }
         return false
+    }
+
+    private fun activityLifecycleStage(activity: MainActivity): String = try {
+        ActivityLifecycleMonitorRegistry.getInstance().getLifecycleStageOf(activity).name
+    } catch (_: RuntimeException) {
+        LIFECYCLE_STAGE_UNAVAILABLE
     }
 
     private fun waitForSmokeInputReadiness(scenario: ActivityScenario<MainActivity>): Boolean {
@@ -735,15 +778,22 @@ class GameActivitySmokeTest {
         return false
     }
 
-    private fun snapshot(scenario: ActivityScenario<MainActivity>): NativeAttemptSnapshot {
+    private fun snapshot(
+        scenario: ActivityScenario<MainActivity>,
+        onActivitySample: ((MainActivity) -> Unit)? = null,
+    ): NativeAttemptSnapshot {
         var value = NativeAttemptSnapshot.fromNativeValues(longArrayOf())
-        scenario.onActivity { value = it.softwareSmokeSnapshotForTest() }
+        scenario.onActivity { activity ->
+            value = activity.softwareSmokeSnapshotForTest()
+            onActivitySample?.invoke(activity)
+        }
         return value
     }
 
     companion object {
         private const val UNCONFIRMED_START_ONLY_ARGUMENT = "unconfirmed_start_only"
         private const val SMOKE_TEST_LOG_TAG = "GameActivitySmokeTest"
+        private const val LIFECYCLE_STAGE_UNAVAILABLE = "unavailable"
         private const val IMMERSIVE_MODE_CONFIRMATION_SETTING = "immersive_mode_confirmations"
         private const val IMMERSIVE_MODE_CONFIRMATION_CONFIRMED = "confirmed"
         private const val LOCAL_API_36_ARM64_AVD = "screen-latency-api36-arm64"
