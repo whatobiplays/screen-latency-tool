@@ -1,6 +1,6 @@
 # Gradle cache reuse verification
 
-This note accompanies a temporary pull request that checks whether a normal same-repository PR restores the Gradle dependency cache published by `main`. It has no build or release effect.
+This file does not change build or release configuration. A pull request for it still runs the repository’s normal validation workflow.
 
 Expected source entry:
 
