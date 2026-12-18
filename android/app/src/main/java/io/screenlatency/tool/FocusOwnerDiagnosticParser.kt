@@ -99,7 +99,13 @@ internal object FocusOwnerDiagnosticParser {
 
         val classifications = fieldOrder.mapNotNull { field ->
             val contents = fieldContents[field] ?: return@mapNotNull null
-            "$field=${classifyOwner(contents.joinToString("\n"), targetPackage)}"
+            val fieldContent = contents.joinToString("\n")
+            val owner = if (isExplicitInputDispatcherNoFocusSentinel(field, fieldContent)) {
+                "none"
+            } else {
+                classifyOwner(fieldContent, targetPackage)
+            }
+            "$field=$owner"
         }
         val captureStatus = when {
             limitReached -> "limit_reached"
@@ -135,6 +141,19 @@ internal object FocusOwnerDiagnosticParser {
             }
 
             else -> null
+        }
+    }
+
+    private fun isExplicitInputDispatcherNoFocusSentinel(field: String, fieldContent: String): Boolean {
+        val documentedLabel = when (field) {
+            "input_dispatcher.focused_windows" -> "FocusedWindows"
+            "input_dispatcher.focused_applications" -> "FocusedApplications"
+            else -> return false
+        }
+        return fieldContent.lineSequence().any { line ->
+            val trimmedLine = line.trim()
+            trimmedLine.substringBefore(':').trim() == documentedLabel &&
+                trimmedLine.substringAfter(':', missingDelimiterValue = "").trim() == "<none>"
         }
     }
 

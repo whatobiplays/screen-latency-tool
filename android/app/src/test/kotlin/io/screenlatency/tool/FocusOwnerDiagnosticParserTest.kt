@@ -98,6 +98,48 @@ class FocusOwnerDiagnosticParserTest {
     }
 
     @Test
+    fun classifiesOnlyDocumentedInputDispatcherNoFocusSentinelsAsNone() {
+        val explicitNoFocus = FocusOwnerDiagnosticParser.summarize(
+            """
+                input_dispatcher
+                FocusedWindows: <none>
+                FocusedApplications: <none>
+            """.trimIndent(),
+            TARGET_PACKAGE,
+        )
+        val absentField = FocusOwnerDiagnosticParser.summarize(
+            "input_dispatcher\nDispatchEnabled: true",
+            TARGET_PACKAGE,
+        )
+        val ambiguousWindows = FocusOwnerDiagnosticParser.summarize(
+            """
+                input_dispatcher
+                FocusedWindows:
+                displayId=0, name='$TARGET_PACKAGE/.Main'
+                displayId=1, name='com.android.systemui/.StatusBar'
+            """.trimIndent(),
+            TARGET_PACKAGE,
+        )
+        val windowManagerNull = FocusOwnerDiagnosticParser.summarize(
+            "window_manager\nmCurrentFocus=null",
+            TARGET_PACKAGE,
+        )
+
+        assertEquals(
+            "capture_status=observed input_dispatcher.focused_windows=none " +
+                "input_dispatcher.focused_applications=none",
+            explicitNoFocus,
+        )
+        assertFalse(explicitNoFocus.contains("<none>"))
+        assertEquals("capture_status=no_matching_fields", absentField)
+        assertEquals(
+            "capture_status=observed input_dispatcher.focused_windows=ambiguous",
+            ambiguousWindows,
+        )
+        assertEquals("capture_status=observed window_manager.current_focus=none", windowManagerNull)
+    }
+
+    @Test
     fun distinguishesNoMatchingFieldsFromAValidNullFocus() {
         assertEquals(
             "capture_status=no_matching_fields",
