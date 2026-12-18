@@ -2,6 +2,7 @@ package io.screenlatency.tool
 
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class FocusOwnerDiagnosticParserTest {
@@ -152,6 +153,25 @@ class FocusOwnerDiagnosticParserTest {
         )
 
         assertEquals("capture_status=limit_reached window_manager.current_focus=target", summary)
+    }
+
+    @Test
+    fun marksCharacterLimitWithoutRetainingRawContents() {
+        val privateWindowTitle = "private-window-title-not-retained"
+        val lines = listOf(
+            "window_manager",
+            "mCurrentFocus=Window{u0 $TARGET_PACKAGE/.Main}",
+        ) + List(14) { privateWindowTitle.padEnd(142, 'x') }
+        val rawOutput = lines.joinToString("\n")
+
+        assertTrue(rawOutput.length > 2_048)
+        assertEquals(16, lines.size)
+        assertTrue(lines.all { it.length < 240 })
+
+        val summary = FocusOwnerDiagnosticParser.summarize(rawOutput, TARGET_PACKAGE)
+
+        assertEquals("capture_status=limit_reached window_manager.current_focus=target", summary)
+        assertFalse(summary.contains(privateWindowTitle))
     }
 
     @Test
