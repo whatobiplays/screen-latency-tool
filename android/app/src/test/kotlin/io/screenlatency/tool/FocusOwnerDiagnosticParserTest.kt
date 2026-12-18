@@ -1,5 +1,6 @@
 package io.screenlatency.tool
 
+import java.io.ByteArrayInputStream
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -12,6 +13,97 @@ class FocusOwnerDiagnosticParserTest {
             "dumpsys -t 1 window displays",
             FocusOwnerDiagnosticParser.WINDOW_MANAGER_QUERY,
         )
+    }
+
+    @Test
+    fun runsOnlyTheTwoDirectBoundedQueries() {
+        assertEquals(
+            listOf("dumpsys -t 1 window displays", "dumpsys -t 1 input"),
+            FocusOwnerDiagnosticParser.QUERY_COMMANDS,
+        )
+    }
+
+    @Test
+    fun streamsFocusFieldsIntoSanitizedSummaries() {
+        val outputByCommand = mapOf(
+            FocusOwnerDiagnosticParser.WINDOW_MANAGER_QUERY to
+                "mCurrentFocus=Window{3fa81 u0 $TARGET_PACKAGE/.MainActivity title=private-title}",
+            FocusOwnerDiagnosticParser.INPUT_DISPATCHER_QUERY to buildString {
+                repeat(20) { appendLine("DispatchEnabled: 1") }
+                appendLine("FocusedWindows:")
+                append("  WindowInfo{token=0xabc name='com.android.systemui/.StatusBar' title=private-dialog}")
+            },
+        )
+        val executed = mutableListOf<String>()
+
+        val summary = FocusOwnerDiagnosticParser.capture(TARGET_PACKAGE) { command ->
+            executed += command
+            ByteArrayInputStream(outputByCommand.getValue(command).toByteArray())
+        }
+
+        assertEquals(FocusOwnerDiagnosticParser.QUERY_COMMANDS, executed)
+        assertEquals(
+            "window_manager{capture_status=observed window_manager.current_focus=target} " +
+                "input_dispatcher{capture_status=observed input_dispatcher.focused_windows=system_ui}",
+            summary,
+        )
+        assertFalse(summary.contains(TARGET_PACKAGE))
+        assertFalse(summary.contains("3fa81"))
+        assertFalse(summary.contains("0xabc"))
+        assertFalse(summary.contains("private-title"))
+        assertFalse(summary.contains("private-dialog"))
+    }
+
+    @Test
+    fun capsCombinedStreamInputAtTheExistingByteLimit() {
+        val bytesReadByCommand = mutableMapOf<String, Int>()
+        val oversizedOutput = "private-output-marker ".repeat(400).toByteArray()
+
+        val summary = FocusOwnerDiagnosticParser.capture(TARGET_PACKAGE) { command ->
+            object : ByteArrayInputStream(oversizedOutput) {
+                override fun read(buffer: ByteArray, offset: Int, length: Int): Int {
+                    val count = super.read(buffer, offset, length)
+                    if (count > 0) bytesReadByCommand[command] =
+                        (bytesReadByCommand[command] ?: 0) + count
+                    return count
+                }
+            }
+        }
+
+        assertEquals(FocusOwnerDiagnosticParser.QUERY_COMMANDS.size, bytesReadByCommand.size)
+        assertEquals(FocusOwnerDiagnosticParser.MAX_OUTPUT_BYTES, bytesReadByCommand.values.sum())
+        assertTrue(summary.contains("capture_status=limit_reached"))
+        assertFalse(summary.contains("private-output-marker"))
+    }
+
+    @Test
+    fun reportsIncompleteCaptureWhenFocusFieldFollowsPerQueryByteCap() {
+        val focusAfterCap = ByteArray(1_024) { 'x'.code.toByte() } +
+            "\nmCurrentFocus=Window{u0 $TARGET_PACKAGE/.Main}".toByteArray()
+
+        val summary = FocusOwnerDiagnosticParser.capture(TARGET_PACKAGE) { command ->
+            ByteArrayInputStream(
+                if (command == FocusOwnerDiagnosticParser.WINDOW_MANAGER_QUERY) {
+                    focusAfterCap
+                } else {
+                    byteArrayOf()
+                },
+            )
+        }
+
+        assertTrue(summary.contains("window_manager{capture_status=limit_reached}"))
+        assertFalse(summary.contains("window_manager{capture_status=no_matching_fields}"))
+        assertFalse(summary.contains(TARGET_PACKAGE))
+    }
+
+    @Test
+    fun reportsCaptureFailureWithoutRetainingExceptionText() {
+        val summary = FocusOwnerDiagnosticParser.capture(TARGET_PACKAGE) {
+            throw IllegalStateException("private-command-failure")
+        }
+
+        assertEquals("capture_status=unavailable", summary)
+        assertFalse(summary.contains("private-command-failure"))
     }
 
     @Test
@@ -156,6 +248,21 @@ class FocusOwnerDiagnosticParserTest {
 
         assertEquals("capture_status=no_matching_fields window_manager_source=timed_out", summary)
         assertFalse(summary.contains("SERVICE 'window'"))
+        assertFalse(summary.contains("1000ms"))
+    }
+
+    @Test
+    fun classifiesTheInputDispatcherTimeoutWithoutRetainingItsRawText() {
+        val summary = FocusOwnerDiagnosticParser.summarize(
+            "input_dispatcher\n*** SERVICE 'input' DUMP TIMEOUT (1000ms) EXPIRED ***",
+            TARGET_PACKAGE,
+        )
+
+        assertEquals(
+            "capture_status=no_matching_fields input_dispatcher_source=timed_out",
+            summary,
+        )
+        assertFalse(summary.contains("SERVICE 'input'"))
         assertFalse(summary.contains("1000ms"))
     }
 

@@ -12,7 +12,6 @@ import androidx.test.core.app.ActivityScenario
 import androidx.test.core.app.ApplicationProvider
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
-import java.io.ByteArrayOutputStream
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -585,12 +584,9 @@ class GameActivitySmokeTest {
     ) {
         val startedAtElapsedRealtimeNs = SystemClock.elapsedRealtimeNanos()
         val fields = runCatching {
-            val capture = boundedFocusOwnerOutput(automation)
-            FocusOwnerDiagnosticParser.summarize(
-                capture.output,
-                targetPackage,
-                capture.byteLimitReached,
-            )
+            FocusOwnerDiagnosticParser.capture(targetPackage) { command ->
+                ParcelFileDescriptor.AutoCloseInputStream(automation.executeShellCommand(command))
+            }
         }.getOrElse { FocusOwnerDiagnosticParser.captureUnavailable() }
         val finishedAtElapsedRealtimeNs = SystemClock.elapsedRealtimeNanos()
         Log.w(
@@ -598,34 +594,6 @@ class GameActivitySmokeTest {
             "window_focus_owner_observation start_elapsed_realtime_ns=$startedAtElapsedRealtimeNs " +
                 "finish_elapsed_realtime_ns=$finishedAtElapsedRealtimeNs fields=$fields",
         )
-    }
-
-    private data class BoundedFocusOwnerOutput(
-        val output: String,
-        val byteLimitReached: Boolean,
-    )
-
-    private fun boundedFocusOwnerOutput(automation: android.app.UiAutomation): BoundedFocusOwnerOutput {
-        val input = ParcelFileDescriptor.AutoCloseInputStream(
-            automation.executeShellCommand(FOCUS_OWNER_OBSERVATION_COMMAND),
-        )
-        return input.use { stream ->
-            val output = ByteArrayOutputStream()
-            val buffer = ByteArray(256)
-            while (output.size() < FocusOwnerDiagnosticParser.MAX_OUTPUT_BYTES) {
-                val bytesToRead = minOf(
-                    buffer.size,
-                    FocusOwnerDiagnosticParser.MAX_OUTPUT_BYTES - output.size(),
-                )
-                val bytesRead = stream.read(buffer, 0, bytesToRead)
-                if (bytesRead <= 0) break
-                output.write(buffer, 0, bytesRead)
-            }
-            BoundedFocusOwnerOutput(
-                output = output.toString(Charsets.UTF_8.name()).trim(),
-                byteLimitReached = output.size() == FocusOwnerDiagnosticParser.MAX_OUTPUT_BYTES,
-            )
-        }
     }
 
     private fun gamepadEvent(downTime: Long, eventTime: Long, action: Int): KeyEvent =
@@ -776,15 +744,6 @@ class GameActivitySmokeTest {
     companion object {
         private const val UNCONFIRMED_START_ONLY_ARGUMENT = "unconfirmed_start_only"
         private const val SMOKE_TEST_LOG_TAG = "GameActivitySmokeTest"
-        private const val FOCUS_OWNER_OBSERVATION_COMMAND =
-                "printf 'window_manager\\n'; " +
-                FocusOwnerDiagnosticParser.WINDOW_MANAGER_QUERY + " 2>/dev/null | " +
-                "grep -E -m 4 'mCurrentFocus|mFocusedApp|mFocusedWindow|" +
-                "SERVICE .window. DUMP TIMEOUT \\([0-9][0-9]*ms\\) EXPIRED' | cut -c1-240; " +
-                "printf 'input_dispatcher\\n'; " +
-                "dumpsys -t 1 input 2>/dev/null | " +
-                "grep -E -i -A 1 -m 4 'focusedwindows|focusedapplications|focusedwindow|focusedapplication' " +
-                "| cut -c1-240"
         private const val IMMERSIVE_MODE_CONFIRMATION_SETTING = "immersive_mode_confirmations"
         private const val IMMERSIVE_MODE_CONFIRMATION_CONFIRMED = "confirmed"
         private const val LOCAL_API_36_ARM64_AVD = "screen-latency-api36-arm64"

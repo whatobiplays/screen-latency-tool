@@ -1,21 +1,28 @@
 package io.screenlatency.tool
 
+import java.io.ByteArrayOutputStream
+import java.io.InputStream
+
 /**
- * Reduces system focus dumps to a bounded summary for smoke-test diagnostics.
+ * Reduces bounded system focus dumps to fixed smoke-test diagnostics.
  *
- * Raw dumps can contain window IDs, titles, and package names. The summary keeps
- * only fixed field labels and owner categories before the test writes a log entry.
- * A limit status marks summaries that may contain only part of the dump.
+ * Capture reads each direct query in chunks and logs only fixed field labels and owner
+ * categories. Window IDs, titles, and package names are discarded after classification. A cap
+ * status marks output that may be incomplete.
  */
 internal object FocusOwnerDiagnosticParser {
     internal const val MAX_OUTPUT_BYTES = 2_048
     internal const val WINDOW_MANAGER_QUERY = "dumpsys -t 1 window displays"
+    internal const val INPUT_DISPATCHER_QUERY = "dumpsys -t 1 input"
+    internal val QUERY_COMMANDS = listOf(WINDOW_MANAGER_QUERY, INPUT_DISPATCHER_QUERY)
     private const val MAX_OUTPUT_CHARS = 2_048
     private const val MAX_LINES = 16
+    private const val MAX_CAPTURE_LINES = MAX_OUTPUT_BYTES
     private const val MAX_LINE_CHARS = 240
 
     private const val WINDOW_MANAGER = "window_manager"
     private const val INPUT_DISPATCHER = "input_dispatcher"
+    private const val MAX_BYTES_PER_QUERY = MAX_OUTPUT_BYTES / 2
 
     private val fieldOrder = listOf(
         "window_manager.current_focus",
@@ -34,6 +41,10 @@ internal object FocusOwnerDiagnosticParser {
         """^\*\*\* SERVICE ['"]window['"] DUMP TIMEOUT \(\d+ms\) EXPIRED \*\*\*$""",
     )
 
+    private val inputDispatcherTimeoutLine = Regex(
+        """^\*\*\* SERVICE 'input' DUMP TIMEOUT \(\d+ms\) EXPIRED \*\*\*$""",
+    )
+
     private val systemOwnerCategories = mapOf(
         "com.android.systemui" to "system_ui",
         "com.android.launcher3" to "launcher",
@@ -45,11 +56,68 @@ internal object FocusOwnerDiagnosticParser {
         "com.android.settings" to "settings",
     )
 
+    private data class Query(val source: String, val command: String)
+    private data class BoundedOutput(val output: String, val byteLimitReached: Boolean)
+
+    private val queries = listOf(
+        Query(WINDOW_MANAGER, WINDOW_MANAGER_QUERY),
+        Query(INPUT_DISPATCHER, INPUT_DISPATCHER_QUERY),
+    )
+
+    /** Runs the two fixed queries and returns only their sanitized classifications. */
+    fun capture(targetPackage: String, executeCommand: (String) -> InputStream): String =
+        runCatching {
+            queries.joinToString(" ") { query ->
+                val bounded = readBounded(executeCommand(query.command), MAX_BYTES_PER_QUERY)
+                val summary = summarizeCapture(
+                    "${query.source}\n${bounded.output}",
+                    targetPackage,
+                    bounded.byteLimitReached,
+                )
+                "${query.source}{$summary}"
+            }
+        }.getOrElse { captureUnavailable() }
+
+    private fun readBounded(input: InputStream, maximumBytes: Int): BoundedOutput {
+        val output = ByteArrayOutputStream(maximumBytes)
+        input.use { stream ->
+            val buffer = ByteArray(256)
+            while (output.size() < maximumBytes) {
+                val bytesToRead = minOf(buffer.size, maximumBytes - output.size())
+                val bytesRead = stream.read(buffer, 0, bytesToRead)
+                if (bytesRead <= 0) break
+                output.write(buffer, 0, bytesRead)
+            }
+        }
+        return BoundedOutput(
+            output = output.toString(Charsets.UTF_8.name()).trim(),
+            byteLimitReached = output.size() == maximumBytes,
+        )
+    }
+
     /** Returns classifications only; source dump contents are never copied to the result. */
     fun summarize(
         rawOutput: String,
         targetPackage: String,
         byteLimitReached: Boolean = false,
+    ): String = summarizeWithLineLimit(rawOutput, targetPackage, byteLimitReached, MAX_LINES)
+
+    private fun summarizeCapture(
+        rawOutput: String,
+        targetPackage: String,
+        byteLimitReached: Boolean,
+    ): String = summarizeWithLineLimit(
+        rawOutput,
+        targetPackage,
+        byteLimitReached,
+        MAX_CAPTURE_LINES,
+    )
+
+    private fun summarizeWithLineLimit(
+        rawOutput: String,
+        targetPackage: String,
+        byteLimitReached: Boolean,
+        maxLines: Int,
     ): String {
         val fieldContents = mutableMapOf<String, MutableList<String>>()
         var section: String? = null
@@ -58,19 +126,25 @@ internal object FocusOwnerDiagnosticParser {
         val characterLimitReached = characterBoundedOutput.length > MAX_OUTPUT_CHARS
         val lines = characterBoundedOutput.take(MAX_OUTPUT_CHARS)
             .lineSequence()
-            .take(MAX_LINES + 1)
+            .take(maxLines + 1)
             .toList()
-        val lineCountLimitReached = lines.size > MAX_LINES
-        val consideredLines = lines.take(MAX_LINES)
+        val lineCountLimitReached = lines.size > maxLines
+        val consideredLines = lines.take(maxLines)
         val lineLengthLimitReached = consideredLines.any { it.length > MAX_LINE_CHARS }
         val limitReached = byteLimitReached || characterLimitReached ||
             lineCountLimitReached || lineLengthLimitReached
         var windowManagerTimedOut = false
+        var inputDispatcherTimedOut = false
 
         consideredLines.forEach { rawLine ->
             val line = rawLine.take(MAX_LINE_CHARS)
             if (windowManagerTimeoutLine.matches(line.trim())) {
                 windowManagerTimedOut = true
+                pendingField = null
+                return@forEach
+            }
+            if (inputDispatcherTimeoutLine.matches(line.trim())) {
+                inputDispatcherTimedOut = true
                 pendingField = null
                 return@forEach
             }
@@ -115,6 +189,7 @@ internal object FocusOwnerDiagnosticParser {
         val statusFields = buildList {
             add("capture_status=$captureStatus")
             if (windowManagerTimedOut) add("window_manager_source=timed_out")
+            if (inputDispatcherTimedOut) add("input_dispatcher_source=timed_out")
         }.joinToString(" ")
         if (classifications.isEmpty()) return statusFields
         return "$statusFields ${classifications.joinToString("; ")}"
