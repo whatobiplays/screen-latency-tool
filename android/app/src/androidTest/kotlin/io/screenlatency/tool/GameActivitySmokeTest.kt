@@ -12,7 +12,7 @@ import androidx.test.core.app.ActivityScenario
 import androidx.test.core.app.ApplicationProvider
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
-import java.io.ByteArrayOutputStream
+import androidx.test.runner.lifecycle.ActivityLifecycleMonitorRegistry
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -22,43 +22,6 @@ import org.junit.runner.RunWith
 /** Exercises real framework delivery into GameActivity and software Vulkan presentation. */
 @RunWith(AndroidJUnit4::class)
 class GameActivitySmokeTest {
-    @Test
-    fun timestampReadinessTimeoutDoesNotInjectInput() {
-        val deadlineSamples = longArrayOf(1_000L, 1_050L)
-        var deadlineSampleIndex = 0
-        var injectedEventCount = 0
-
-        val timeout = try {
-            injectGamepadPress(
-                armedAtUptimeNs = 1_000L * NANOS_PER_MILLISECOND + NANOS_PER_MILLISECOND / 2,
-                uptimeMillis = { 1_000L },
-                deadlineUptimeMillis = {
-                    if (deadlineSampleIndex >= deadlineSamples.size) {
-                        throw AssertionError("Timestamp readiness polled after its simulated deadline")
-                    }
-                    deadlineSamples[deadlineSampleIndex++]
-                },
-                yieldThread = {},
-                injectInputEvent = {
-                    injectedEventCount++
-                    false
-                },
-            )
-            null
-        } catch (failure: AssertionError) {
-            failure
-        }
-
-        assertTrue(
-            "Timestamp readiness did not fail at its bounded timeout",
-            timeout?.message?.contains(
-                "No strictly later millisecond input timestamp became available within 50 ms; " +
-                    "arm_uptime_ns=1000500000 candidate_uptime_ms=1000",
-            ) == true,
-        )
-        assertEquals("Input was dispatched before its timestamp became eligible", 0, injectedEventCount)
-    }
-
     @Test
     fun gameActivityInputChangesNativeVulkanStimulus() {
         val context = ApplicationProvider.getApplicationContext<android.content.Context>()
@@ -81,14 +44,43 @@ class GameActivitySmokeTest {
             immersiveModeConfirmationSetting(context),
         )
         val intent = Intent(context, MainActivity::class.java)
+        var readinessStage = LIFECYCLE_STAGE_UNAVAILABLE
+        var focusNonResumedStageSampled = false
+        var unavailableStageSampled = false
+        var finalFocusStage = LIFECYCLE_STAGE_UNAVAILABLE
+        var finalFocusValue = false
         val scenario = ActivityScenario.launch<MainActivity>(intent)
         try {
-            assertTrue("Vulkan FIFO rendering did not become ready", waitUntil(scenario) { snapshot ->
+            val vulkanReady = waitUntil(
+                scenario,
+                onActivitySample = { activity ->
+                    readinessStage = activityLifecycleStage(activity)
+                    if (readinessStage == LIFECYCLE_STAGE_UNAVAILABLE) unavailableStageSampled = true
+                },
+            ) { snapshot ->
                 snapshot.available && snapshot.fifoReady && snapshot.successfulVulkanFrameCount > 0L
-            })
-            val windowFocused = waitForWindowFocus(scenario)
+            }
+            assertTrue("Vulkan FIFO rendering did not become ready", vulkanReady)
+            val windowFocused = waitForWindowFocus(scenario) { focused, stage ->
+                finalFocusValue = focused
+                finalFocusStage = stage
+                when (stage) {
+                    LIFECYCLE_STAGE_UNAVAILABLE -> unavailableStageSampled = true
+                    "RESUMED" -> Unit
+                    else -> focusNonResumedStageSampled = true
+                }
+            }
             if (!windowFocused) {
-                runCatching { logWindowFocusOwnerObservation(automation) }
+                runCatching {
+                    Log.e(
+                        SMOKE_TEST_LOG_TAG,
+                        "focus_lifecycle readiness_stage=$readinessStage " +
+                            "focus_non_resumed_sampled=$focusNonResumedStageSampled " +
+                            "unavailable_sampled=$unavailableStageSampled " +
+                            "final_stage=$finalFocusStage final_focus=$finalFocusValue",
+                    )
+                }
+                runCatching { logWindowFocusOwnerObservation(automation, context.packageName) }
             }
             assertTrue("GameActivity window did not receive input focus", windowFocused)
             scenario.onActivity { activity ->
@@ -457,28 +449,39 @@ class GameActivitySmokeTest {
         yieldThread: () -> Unit = { Thread.yield() },
         injectInputEvent: (KeyEvent) -> Boolean,
     ): Boolean {
-        val boundaryMillis = armedAtUptimeNs / NANOS_PER_MILLISECOND
+        val boundaryMillis = armedAtUptimeNs / GameActivityInputTimestampAdmission.NANOS_PER_MILLISECOND
         assertFalse(
             "The millisecond timestamp at the arm boundary must remain ineligible",
-            isGameActivityEventTimeAfterArm(armedAtUptimeNs, boundaryMillis),
+            GameActivityInputTimestampAdmission.isStrictlyLater(armedAtUptimeNs, boundaryMillis),
         )
         assertTrue(
             "The next millisecond timestamp must follow the arm boundary",
-            isGameActivityEventTimeAfterArm(armedAtUptimeNs, boundaryMillis + 1),
+            GameActivityInputTimestampAdmission.isStrictlyLater(armedAtUptimeNs, boundaryMillis + 1),
         )
-        val downTime = awaitGameActivityEventTimeAfterArm(
+        var downTime = 0L
+        val downAccepted = GameActivityInputTimestampAdmission.dispatchWhenReady(
             armedAtUptimeNs = armedAtUptimeNs,
             uptimeMillis = uptimeMillis,
             deadlineUptimeMillis = deadlineUptimeMillis,
             yieldThread = yieldThread,
-        )
-        val down = gamepadEvent(downTime, downTime, KeyEvent.ACTION_DOWN)
-        android.util.Log.i(
-            SMOKE_TEST_LOG_TAG,
-            "smoke_input_timing arm_uptime_ns=$armedAtUptimeNs " +
-                "down_event_uptime_ns=${downTime * NANOS_PER_MILLISECOND}",
-        )
-        if (!injectInputEvent(down)) return false
+        ) { candidateUptimeMs ->
+            downTime = candidateUptimeMs
+            val eventTimeUptimeNs = candidateUptimeMs *
+                GameActivityInputTimestampAdmission.NANOS_PER_MILLISECOND
+            android.util.Log.i(
+                SMOKE_TEST_LOG_TAG,
+                "smoke_input_timestamp_ready arm_uptime_ns=$armedAtUptimeNs " +
+                    "event_uptime_ns=$eventTimeUptimeNs",
+            )
+            val down = gamepadEvent(candidateUptimeMs, candidateUptimeMs, KeyEvent.ACTION_DOWN)
+            android.util.Log.i(
+                SMOKE_TEST_LOG_TAG,
+                "smoke_input_timing arm_uptime_ns=$armedAtUptimeNs " +
+                    "down_event_uptime_ns=$eventTimeUptimeNs",
+            )
+            injectInputEvent(down)
+        }
+        if (!downAccepted) return false
 
         SystemClock.sleep(150)
         val upTime = SystemClock.uptimeMillis()
@@ -486,44 +489,10 @@ class GameActivitySmokeTest {
         android.util.Log.i(
             SMOKE_TEST_LOG_TAG,
             "smoke_input_release_timing arm_uptime_ns=$armedAtUptimeNs " +
-                "up_event_uptime_ns=${upTime * NANOS_PER_MILLISECOND}",
+                "up_event_uptime_ns=${upTime * GameActivityInputTimestampAdmission.NANOS_PER_MILLISECOND}",
         )
         return injectInputEvent(up)
     }
-
-    /** Waits at most 50 ms for a framework timestamp after the native arm boundary. */
-    private fun awaitGameActivityEventTimeAfterArm(
-        armedAtUptimeNs: Long,
-        uptimeMillis: () -> Long,
-        deadlineUptimeMillis: () -> Long,
-        yieldThread: () -> Unit,
-    ): Long {
-        assertTrue("The native smoke arm timestamp is unavailable", armedAtUptimeNs > 0L)
-        val deadlineUptimeMs = deadlineUptimeMillis() + KEY_EVENT_TIMESTAMP_READY_TIMEOUT_MS
-        while (true) {
-            val candidateUptimeMs = uptimeMillis()
-            if (isGameActivityEventTimeAfterArm(armedAtUptimeNs, candidateUptimeMs)) {
-                val eventTimeUptimeNs = candidateUptimeMs * NANOS_PER_MILLISECOND
-                android.util.Log.i(
-                    SMOKE_TEST_LOG_TAG,
-                    "smoke_input_timestamp_ready arm_uptime_ns=$armedAtUptimeNs " +
-                        "event_uptime_ns=$eventTimeUptimeNs",
-                )
-                return candidateUptimeMs
-            }
-            if (deadlineUptimeMillis() >= deadlineUptimeMs) {
-                throw AssertionError(
-                    "No strictly later millisecond input timestamp became available within " +
-                        "${KEY_EVENT_TIMESTAMP_READY_TIMEOUT_MS} ms; " +
-                        "arm_uptime_ns=$armedAtUptimeNs candidate_uptime_ms=$candidateUptimeMs",
-                )
-            }
-            yieldThread()
-        }
-    }
-
-    private fun isGameActivityEventTimeAfterArm(armedAtUptimeNs: Long, eventTimeUptimeMs: Long): Boolean =
-        eventTimeUptimeMs * NANOS_PER_MILLISECOND > armedAtUptimeNs
 
     private fun assertDisposableSmokeEmulator(automation: android.app.UiAutomation) {
         assertEquals(
@@ -579,39 +548,22 @@ class GameActivitySmokeTest {
      * Records only WindowManager and InputDispatcher focus fields after the existing focus check fails.
      * Shell timeouts, field filters, and a byte cap bound this failure-only observation.
      */
-    private fun logWindowFocusOwnerObservation(automation: android.app.UiAutomation) {
+    private fun logWindowFocusOwnerObservation(
+        automation: android.app.UiAutomation,
+        targetPackage: String,
+    ) {
         val startedAtElapsedRealtimeNs = SystemClock.elapsedRealtimeNanos()
-        val output = runCatching { boundedFocusOwnerOutput(automation) }
-            .getOrElse { "capture_unavailable" }
+        val fields = runCatching {
+            FocusOwnerDiagnosticParser.capture(targetPackage) { command ->
+                ParcelFileDescriptor.AutoCloseInputStream(automation.executeShellCommand(command))
+            }
+        }.getOrElse { FocusOwnerDiagnosticParser.captureUnavailable() }
         val finishedAtElapsedRealtimeNs = SystemClock.elapsedRealtimeNanos()
-        val fields = output.lineSequence()
-            .map { it.trim() }
-            .filter { it.isNotEmpty() }
-            .take(MAX_FOCUS_OWNER_LINES)
-            .joinToString("|") { line -> line.take(MAX_FOCUS_OWNER_LINE_CHARS) }
-            .ifEmpty { "no_matching_focus_fields" }
         Log.w(
             SMOKE_TEST_LOG_TAG,
             "window_focus_owner_observation start_elapsed_realtime_ns=$startedAtElapsedRealtimeNs " +
                 "finish_elapsed_realtime_ns=$finishedAtElapsedRealtimeNs fields=$fields",
         )
-    }
-
-    private fun boundedFocusOwnerOutput(automation: android.app.UiAutomation): String {
-        val input = ParcelFileDescriptor.AutoCloseInputStream(
-            automation.executeShellCommand(FOCUS_OWNER_OBSERVATION_COMMAND),
-        )
-        return input.use { stream ->
-            val output = ByteArrayOutputStream()
-            val buffer = ByteArray(256)
-            while (output.size() < MAX_FOCUS_OWNER_OUTPUT_BYTES) {
-                val bytesToRead = minOf(buffer.size, MAX_FOCUS_OWNER_OUTPUT_BYTES - output.size())
-                val bytesRead = stream.read(buffer, 0, bytesToRead)
-                if (bytesRead <= 0) break
-                output.write(buffer, 0, bytesRead)
-            }
-            output.toString(Charsets.UTF_8.name()).trim()
-        }
     }
 
     private fun gamepadEvent(downTime: Long, eventTime: Long, action: Int): KeyEvent =
@@ -630,11 +582,12 @@ class GameActivitySmokeTest {
 
     private fun waitUntil(
         scenario: ActivityScenario<MainActivity>,
+        onActivitySample: ((MainActivity) -> Unit)? = null,
         condition: (NativeAttemptSnapshot) -> Boolean,
     ): Boolean {
         val deadline = SystemClock.uptimeMillis() + WAIT_TIMEOUT_MS
         while (SystemClock.uptimeMillis() < deadline) {
-            val current = snapshot(scenario)
+            val current = snapshot(scenario, onActivitySample)
             if (condition(current)) return true
             if (current.available && current.phase == PHASE_INVALID) {
                 throw AssertionError(
@@ -696,17 +649,29 @@ class GameActivitySmokeTest {
         return false
     }
 
-    private fun waitForWindowFocus(scenario: ActivityScenario<MainActivity>): Boolean {
+    private fun waitForWindowFocus(
+        scenario: ActivityScenario<MainActivity>,
+        onSample: ((focused: Boolean, lifecycleStage: String) -> Unit)? = null,
+    ): Boolean {
         val deadline = SystemClock.uptimeMillis() + WAIT_TIMEOUT_MS
         while (SystemClock.uptimeMillis() < deadline) {
             var focused = false
+            var stage = LIFECYCLE_STAGE_UNAVAILABLE
             scenario.onActivity { activity ->
                 focused = activity.softwareSmokeWindowFocusedForTest()
+                if (onSample != null) stage = activityLifecycleStage(activity)
             }
+            onSample?.invoke(focused, stage)
             if (focused) return true
             Thread.sleep(POLL_INTERVAL_MS)
         }
         return false
+    }
+
+    private fun activityLifecycleStage(activity: MainActivity): String = try {
+        ActivityLifecycleMonitorRegistry.getInstance().getLifecycleStageOf(activity).name
+    } catch (_: RuntimeException) {
+        LIFECYCLE_STAGE_UNAVAILABLE
     }
 
     private fun waitForSmokeInputReadiness(scenario: ActivityScenario<MainActivity>): Boolean {
@@ -753,26 +718,22 @@ class GameActivitySmokeTest {
         return false
     }
 
-    private fun snapshot(scenario: ActivityScenario<MainActivity>): NativeAttemptSnapshot {
+    private fun snapshot(
+        scenario: ActivityScenario<MainActivity>,
+        onActivitySample: ((MainActivity) -> Unit)? = null,
+    ): NativeAttemptSnapshot {
         var value = NativeAttemptSnapshot.fromNativeValues(longArrayOf())
-        scenario.onActivity { value = it.softwareSmokeSnapshotForTest() }
+        scenario.onActivity { activity ->
+            value = activity.softwareSmokeSnapshotForTest()
+            onActivitySample?.invoke(activity)
+        }
         return value
     }
 
     companion object {
         private const val UNCONFIRMED_START_ONLY_ARGUMENT = "unconfirmed_start_only"
         private const val SMOKE_TEST_LOG_TAG = "GameActivitySmokeTest"
-        private const val FOCUS_OWNER_OBSERVATION_COMMAND =
-                "printf 'window_manager\\n'; " +
-                "dumpsys -t 1 window windows 2>/dev/null | " +
-                "grep -E -m 4 'mCurrentFocus|mFocusedApp|mFocusedWindow' | cut -c1-240; " +
-                "printf 'input_dispatcher\\n'; " +
-                "dumpsys -t 1 input 2>/dev/null | " +
-                "grep -E -i -A 1 -m 4 'focusedwindows|focusedapplications|focusedwindow|focusedapplication' " +
-                "| cut -c1-240"
-        private const val MAX_FOCUS_OWNER_OUTPUT_BYTES = 2048
-        private const val MAX_FOCUS_OWNER_LINES = 16
-        private const val MAX_FOCUS_OWNER_LINE_CHARS = 240
+        private const val LIFECYCLE_STAGE_UNAVAILABLE = "unavailable"
         private const val IMMERSIVE_MODE_CONFIRMATION_SETTING = "immersive_mode_confirmations"
         private const val IMMERSIVE_MODE_CONFIRMATION_CONFIRMED = "confirmed"
         private const val LOCAL_API_36_ARM64_AVD = "screen-latency-api36-arm64"
@@ -784,7 +745,5 @@ class GameActivitySmokeTest {
         private const val POLL_INTERVAL_MS = 25L
         private const val FULLSCREEN_STABLE_MS = 500L
         private const val FULLSCREEN_STABLE_FRAME_COUNT = 20L
-        private const val KEY_EVENT_TIMESTAMP_READY_TIMEOUT_MS = 50L
-        private const val NANOS_PER_MILLISECOND = 1_000_000L
     }
 }
