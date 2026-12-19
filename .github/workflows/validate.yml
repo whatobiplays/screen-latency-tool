@@ -129,15 +129,6 @@ jobs:
             adb devices -l || true
             exit 1
           fi
-          if timeout 30 adb shell wm dismiss-keyguard; then
-            :
-          else
-            keyguard_status=$?
-            echo "API 36 emulator keyguard dismissal failed with exit code ${keyguard_status}."
-            tail -n 120 "${RUNNER_TEMP}/screen-latency-tool-emulator.log" || true
-            adb devices -l || true
-            exit 1
-          fi
           mapfile -t matching_serials < <(
             while read -r candidate state _; do
               if [[ "${candidate}" =~ ^emulator-[0-9]+$ && "${state}" == "device" ]]; then
@@ -158,7 +149,17 @@ jobs:
         env:
           ANDROID_SERIAL: ${{ steps.boot-emulator.outputs.serial }}
           SMOKE_SETUP_TRANSCRIPT_PATH: ${{ runner.temp }}/screen-latency-tool-setup-transcript.txt
-        run: bash .github/scripts/prepare_smoke_immersive_confirmation.sh
+        run: |
+          bash .github/scripts/prepare_smoke_immersive_confirmation.sh
+          if timeout 30 adb -s "${ANDROID_SERIAL}" shell wm dismiss-keyguard; then
+            :
+          else
+            keyguard_status=$?
+            echo "API 36 emulator keyguard dismissal failed with exit code ${keyguard_status}."
+            tail -n 120 "${RUNNER_TEMP}/screen-latency-tool-emulator.log" || true
+            adb devices -l || true
+            exit 1
+          fi
       - name: Run the bounded GameActivity and Vulkan integration smoke
         id: run-smoke
         env:

@@ -11,9 +11,45 @@ from unittest.mock import patch
 
 
 SCRIPT = Path(__file__).with_name("prepare_smoke_immersive_confirmation.sh")
+WORKFLOW = SCRIPT.parents[1] / "workflows" / "validate.yml"
 
 
 class PrepareSmokeImmersiveConfirmationTest(unittest.TestCase):
+    def test_keyguard_dismissal_follows_confirmation_reboot(self):
+        workflow = WORKFLOW.read_text(encoding="utf-8")
+        boot_start = workflow.index("      - name: Boot the API 36 emulator")
+        confirmation_start = workflow.index(
+            "      - name: Confirm immersive mode on the verified smoke AVD",
+            boot_start,
+        )
+        smoke_start = workflow.index(
+            "      - name: Run the bounded GameActivity and Vulkan integration smoke",
+            confirmation_start,
+        )
+        boot_step = workflow[boot_start:confirmation_start]
+        confirmation_step = workflow[confirmation_start:smoke_start]
+        dismissal = 'timeout 30 adb -s "${ANDROID_SERIAL}" shell wm dismiss-keyguard'
+
+        self.assertNotIn(dismissal, boot_step)
+        self.assertEqual(workflow.count(dismissal), 1)
+        self.assertIn("id: confirm-immersive", confirmation_step)
+        self.assertIn(
+            "ANDROID_SERIAL: ${{ steps.boot-emulator.outputs.serial }}",
+            confirmation_step,
+        )
+        self.assertLess(
+            confirmation_step.index("bash .github/scripts/prepare_smoke_immersive_confirmation.sh"),
+            confirmation_step.index(dismissal),
+        )
+        self.assertIn(
+            "API 36 emulator keyguard dismissal failed with exit code",
+            confirmation_step,
+        )
+        self.assertIn(
+            'tail -n 120 "${RUNNER_TEMP}/screen-latency-tool-emulator.log" || true',
+            confirmation_step,
+        )
+
     def run_setup(
         self,
         boot_ids,
