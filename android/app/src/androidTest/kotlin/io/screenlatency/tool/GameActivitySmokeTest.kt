@@ -23,43 +23,6 @@ import org.junit.runner.RunWith
 @RunWith(AndroidJUnit4::class)
 class GameActivitySmokeTest {
     @Test
-    fun timestampReadinessTimeoutDoesNotInjectInput() {
-        val deadlineSamples = longArrayOf(1_000L, 1_050L)
-        var deadlineSampleIndex = 0
-        var injectedEventCount = 0
-
-        val timeout = try {
-            injectGamepadPress(
-                armedAtUptimeNs = 1_000L * NANOS_PER_MILLISECOND + NANOS_PER_MILLISECOND / 2,
-                uptimeMillis = { 1_000L },
-                deadlineUptimeMillis = {
-                    if (deadlineSampleIndex >= deadlineSamples.size) {
-                        throw AssertionError("Timestamp readiness polled after its simulated deadline")
-                    }
-                    deadlineSamples[deadlineSampleIndex++]
-                },
-                yieldThread = {},
-                injectInputEvent = {
-                    injectedEventCount++
-                    false
-                },
-            )
-            null
-        } catch (failure: AssertionError) {
-            failure
-        }
-
-        assertTrue(
-            "Timestamp readiness did not fail at its bounded timeout",
-            timeout?.message?.contains(
-                "No strictly later millisecond input timestamp became available within 50 ms; " +
-                    "arm_uptime_ns=1000500000 candidate_uptime_ms=1000",
-            ) == true,
-        )
-        assertEquals("Input was dispatched before its timestamp became eligible", 0, injectedEventCount)
-    }
-
-    @Test
     fun gameActivityInputChangesNativeVulkanStimulus() {
         val context = ApplicationProvider.getApplicationContext<android.content.Context>()
         val automation = InstrumentationRegistry.getInstrumentation().uiAutomation
@@ -486,28 +449,39 @@ class GameActivitySmokeTest {
         yieldThread: () -> Unit = { Thread.yield() },
         injectInputEvent: (KeyEvent) -> Boolean,
     ): Boolean {
-        val boundaryMillis = armedAtUptimeNs / NANOS_PER_MILLISECOND
+        val boundaryMillis = armedAtUptimeNs / GameActivityInputTimestampAdmission.NANOS_PER_MILLISECOND
         assertFalse(
             "The millisecond timestamp at the arm boundary must remain ineligible",
-            isGameActivityEventTimeAfterArm(armedAtUptimeNs, boundaryMillis),
+            GameActivityInputTimestampAdmission.isStrictlyLater(armedAtUptimeNs, boundaryMillis),
         )
         assertTrue(
             "The next millisecond timestamp must follow the arm boundary",
-            isGameActivityEventTimeAfterArm(armedAtUptimeNs, boundaryMillis + 1),
+            GameActivityInputTimestampAdmission.isStrictlyLater(armedAtUptimeNs, boundaryMillis + 1),
         )
-        val downTime = awaitGameActivityEventTimeAfterArm(
+        var downTime = 0L
+        val downAccepted = GameActivityInputTimestampAdmission.dispatchWhenReady(
             armedAtUptimeNs = armedAtUptimeNs,
             uptimeMillis = uptimeMillis,
             deadlineUptimeMillis = deadlineUptimeMillis,
             yieldThread = yieldThread,
-        )
-        val down = gamepadEvent(downTime, downTime, KeyEvent.ACTION_DOWN)
-        android.util.Log.i(
-            SMOKE_TEST_LOG_TAG,
-            "smoke_input_timing arm_uptime_ns=$armedAtUptimeNs " +
-                "down_event_uptime_ns=${downTime * NANOS_PER_MILLISECOND}",
-        )
-        if (!injectInputEvent(down)) return false
+        ) { candidateUptimeMs ->
+            downTime = candidateUptimeMs
+            val eventTimeUptimeNs = candidateUptimeMs *
+                GameActivityInputTimestampAdmission.NANOS_PER_MILLISECOND
+            android.util.Log.i(
+                SMOKE_TEST_LOG_TAG,
+                "smoke_input_timestamp_ready arm_uptime_ns=$armedAtUptimeNs " +
+                    "event_uptime_ns=$eventTimeUptimeNs",
+            )
+            val down = gamepadEvent(candidateUptimeMs, candidateUptimeMs, KeyEvent.ACTION_DOWN)
+            android.util.Log.i(
+                SMOKE_TEST_LOG_TAG,
+                "smoke_input_timing arm_uptime_ns=$armedAtUptimeNs " +
+                    "down_event_uptime_ns=$eventTimeUptimeNs",
+            )
+            injectInputEvent(down)
+        }
+        if (!downAccepted) return false
 
         SystemClock.sleep(150)
         val upTime = SystemClock.uptimeMillis()
@@ -515,44 +489,10 @@ class GameActivitySmokeTest {
         android.util.Log.i(
             SMOKE_TEST_LOG_TAG,
             "smoke_input_release_timing arm_uptime_ns=$armedAtUptimeNs " +
-                "up_event_uptime_ns=${upTime * NANOS_PER_MILLISECOND}",
+                "up_event_uptime_ns=${upTime * GameActivityInputTimestampAdmission.NANOS_PER_MILLISECOND}",
         )
         return injectInputEvent(up)
     }
-
-    /** Waits at most 50 ms for a framework timestamp after the native arm boundary. */
-    private fun awaitGameActivityEventTimeAfterArm(
-        armedAtUptimeNs: Long,
-        uptimeMillis: () -> Long,
-        deadlineUptimeMillis: () -> Long,
-        yieldThread: () -> Unit,
-    ): Long {
-        assertTrue("The native smoke arm timestamp is unavailable", armedAtUptimeNs > 0L)
-        val deadlineUptimeMs = deadlineUptimeMillis() + KEY_EVENT_TIMESTAMP_READY_TIMEOUT_MS
-        while (true) {
-            val candidateUptimeMs = uptimeMillis()
-            if (isGameActivityEventTimeAfterArm(armedAtUptimeNs, candidateUptimeMs)) {
-                val eventTimeUptimeNs = candidateUptimeMs * NANOS_PER_MILLISECOND
-                android.util.Log.i(
-                    SMOKE_TEST_LOG_TAG,
-                    "smoke_input_timestamp_ready arm_uptime_ns=$armedAtUptimeNs " +
-                        "event_uptime_ns=$eventTimeUptimeNs",
-                )
-                return candidateUptimeMs
-            }
-            if (deadlineUptimeMillis() >= deadlineUptimeMs) {
-                throw AssertionError(
-                    "No strictly later millisecond input timestamp became available within " +
-                        "${KEY_EVENT_TIMESTAMP_READY_TIMEOUT_MS} ms; " +
-                        "arm_uptime_ns=$armedAtUptimeNs candidate_uptime_ms=$candidateUptimeMs",
-                )
-            }
-            yieldThread()
-        }
-    }
-
-    private fun isGameActivityEventTimeAfterArm(armedAtUptimeNs: Long, eventTimeUptimeMs: Long): Boolean =
-        eventTimeUptimeMs * NANOS_PER_MILLISECOND > armedAtUptimeNs
 
     private fun assertDisposableSmokeEmulator(automation: android.app.UiAutomation) {
         assertEquals(
@@ -805,7 +745,5 @@ class GameActivitySmokeTest {
         private const val POLL_INTERVAL_MS = 25L
         private const val FULLSCREEN_STABLE_MS = 500L
         private const val FULLSCREEN_STABLE_FRAME_COUNT = 20L
-        private const val KEY_EVENT_TIMESTAMP_READY_TIMEOUT_MS = 50L
-        private const val NANOS_PER_MILLISECOND = 1_000_000L
     }
 }

@@ -15,7 +15,7 @@ WORKFLOW = SCRIPT.parents[1] / "workflows" / "validate.yml"
 
 
 class PrepareSmokeImmersiveConfirmationTest(unittest.TestCase):
-    def test_keyguard_dismissal_follows_confirmation_reboot(self):
+    def test_keyguard_dismissal_uses_the_verified_smoke_serial(self):
         workflow = WORKFLOW.read_text(encoding="utf-8")
         boot_start = workflow.index("      - name: Boot the API 36 emulator")
         confirmation_start = workflow.index(
@@ -30,9 +30,35 @@ class PrepareSmokeImmersiveConfirmationTest(unittest.TestCase):
         confirmation_step = workflow[confirmation_start:smoke_start]
         dismissal = 'timeout 30 adb -s "${ANDROID_SERIAL}" shell wm dismiss-keyguard'
 
-        self.assertNotIn(dismissal, boot_step)
         self.assertEqual(workflow.count(dismissal), 1)
-        self.assertIn("id: confirm-immersive", confirmation_step)
+        self.assertNotIn("adb shell wm dismiss-keyguard", workflow)
+        self.assertNotIn(dismissal, boot_step)
+        self.assertIn('if [ "${avd_name}" = "screen-latency-api36" ]; then', boot_step)
+        self.assertIn('if [ "${#matching_serials[@]}" -ne 1 ]; then', boot_step)
+        self.assertIn("Expected exactly one ready screen-latency-api36 emulator", boot_step)
+        self.assertIn(
+            'echo "serial=${matching_serials[0]}" >> "${GITHUB_OUTPUT}"',
+            boot_step,
+        )
+        selection_start = boot_step.index("mapfile -t matching_serials")
+        ready_device_check = boot_step.index(
+            'if [[ "${candidate}" =~ ^emulator-[0-9]+$ && "${state}" == "device" ]]; then',
+        )
+        serial_scoped_avd_query = boot_step.index(
+            'avd_name="$(timeout 10 adb -s "${candidate}" emu avd name',
+        )
+        matching_avd_check = boot_step.index(
+            'if [ "${avd_name}" = "screen-latency-api36" ]; then',
+        )
+        unique_avd_guard = boot_step.index('if [ "${#matching_serials[@]}" -ne 1 ]; then')
+        serial_output = boot_step.index(
+            'echo "serial=${matching_serials[0]}" >> "${GITHUB_OUTPUT}"',
+        )
+        self.assertLess(selection_start, ready_device_check)
+        self.assertLess(ready_device_check, serial_scoped_avd_query)
+        self.assertLess(serial_scoped_avd_query, matching_avd_check)
+        self.assertLess(matching_avd_check, unique_avd_guard)
+        self.assertLess(unique_avd_guard, serial_output)
         self.assertIn(
             "ANDROID_SERIAL: ${{ steps.boot-emulator.outputs.serial }}",
             confirmation_step,
@@ -41,6 +67,7 @@ class PrepareSmokeImmersiveConfirmationTest(unittest.TestCase):
             confirmation_step.index("bash .github/scripts/prepare_smoke_immersive_confirmation.sh"),
             confirmation_step.index(dismissal),
         )
+        self.assertIn("id: confirm-immersive", confirmation_step)
         self.assertIn(
             "API 36 emulator keyguard dismissal failed with exit code",
             confirmation_step,
