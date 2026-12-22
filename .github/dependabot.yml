@@ -8,3 +8,5 @@ updates:
     directory: /android
     schedule:
       interval: weekly
+    ignore:
+      - dependency-name: org.robolectric:android-all-instrumented
