@@ -179,7 +179,7 @@ dependencies {
     implementation(project(":probe"))
     testImplementation("junit:junit:4.13.2")
     testImplementation("org.mockito:mockito-core:5.24.0")
-    testImplementation("org.robolectric:robolectric:4.16.1")
+    testImplementation("org.robolectric:robolectric:4.18.1")
     add(robolectricApi36RuntimeArtifacts.name, robolectricApi36RuntimeCoordinate)
     androidTestImplementation("androidx.test:runner:1.6.2")
     androidTestImplementation("androidx.test:core:1.6.1")
